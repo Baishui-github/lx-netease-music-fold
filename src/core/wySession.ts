@@ -267,14 +267,22 @@ export const refreshWySession = ({ force = false } = {}): Promise<void> => {
       if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
 
       let nextCookie: string | null = result?.cookie ?? null
-      let sourceLabel = '响应头'
+      const channelTag = result?.source?.split(':')[1]
+      let sourceLabel = channelTag ? `响应头/${channelTag}` : '响应头'
       if (!nextCookie) {
-        // Android RN fetch 可能吞掉 Set-Cookie，兜底从原生 CookieManager 回读。
+        // Android RN fetch 可能吞掉 Set-Cookie，兜底从原生 CookieManager 跨子域回读。
         if (Platform.OS === 'android') await CookieManager.flush().catch(() => {})
-        const nativeCookies = await CookieManager.get(COOKIE_URL, true)
+        const mergedNative: Record<string, { value?: string }> = {}
+        for (const hostUrl of [COOKIE_URL, 'https://interfacepc.music.163.com', 'https://interface.music.163.com']) {
+          const hostCookies = await CookieManager.get(hostUrl, true).catch(() => null)
+          if (!hostCookies) continue
+          for (const [k, v] of Object.entries(hostCookies)) {
+            if (v?.value) mergedNative[k] = v
+          }
+        }
         if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
-        nextCookie = mergeNativeMusicCookies(cookie, nativeCookies)
-        sourceLabel = '原生 Cookie 兜底'
+        nextCookie = mergeNativeMusicCookies(cookie, mergedNative)
+        sourceLabel = channelTag ? `原生兜底/${channelTag}` : '原生 Cookie 兜底'
       }
       if (!nextCookie) throw new Error('未从响应头或原生 Cookie 获取到有效凭据')
 

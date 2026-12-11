@@ -1,15 +1,63 @@
 import { httpFetch } from '../../request'
-import { weapi } from './utils/crypto'
+import { eapi, weapi } from './utils/crypto'
 import { getWyUidCache, saveWyUidCache } from '@/utils/data'
 import { toast, toMD5 } from '@/utils/tools'
 import settingState from "@/store/setting/state";
 import { setWyVipType } from "@/store/user/action";
 // 续期时合并服务器返回的登录凭据。
-import { mergeLoginCookies } from './loginCookie'
+import { mergeLoginCookies, parseCookie } from './loginCookie'
 
 const WY_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-const WY_PC_COOKIE = 'os=pc; appver=3.0.18.203152'
+const WY_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.29.205117'
+const WY_PC_COOKIE = 'os=pc; appver=3.1.17.204416'
+
+const buildPcEapiHeader = (cookie) => {
+  const parsed = parseCookie(cookie)
+  const csrfToken = parsed.get('__csrf') || ''
+  const musicU = parsed.get('MUSIC_U') || ''
+  const header = {
+    osver: parsed.get('osver') || 'Microsoft-Windows-10-Professional-build-19045-64bit',
+    os: parsed.get('os') || 'pc',
+    appver: parsed.get('appver') || '3.1.17.204416',
+    versioncode: parsed.get('versioncode') || '140',
+    mobilename: '',
+    buildver: String(Math.floor(Date.now() / 1000)),
+    resolution: '1920x1080',
+    __csrf: csrfToken,
+    channel: parsed.get('channel') || 'netease',
+    requestId: `${Date.now()}_${String(Math.floor(Math.random() * 1000)).padStart(4, '0')}`,
+  }
+  if (musicU) header.MUSIC_U = musicU
+  const nmtid = parsed.get('NMTID')
+  if (nmtid) header.NMTID = nmtid
+  return header
+}
+
+const buildHeaderCookieString = (header) =>
+  Object.entries(header)
+    .filter(([, value]) => value !== undefined && value !== null && String(value) !== '')
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
+    .join('; ')
+
+const normalizeRefreshResult = (cookie, { body, statusCode, headers }, channelLabel) => {
+  if (body?.code === 301 || statusCode === 401 || statusCode === 403) {
+    const err = new Error('网易云登录已过期 (301)')
+    err.code = 301
+    throw err
+  }
+  if (statusCode !== 200 || body?.code !== 200) {
+    const err = new Error(`网易云登录续期失败 (${body?.code ?? statusCode})`)
+    err.code = body?.code ?? statusCode
+    throw err
+  }
+  try {
+    return { cookie: mergeLoginCookies(cookie, headers), source: `headers:${channelLabel}` }
+  } catch {
+    return { cookie: null, source: `native_fallback:${channelLabel}` }
+  }
+}
 
 export default {
   // PC 客户端协议二维码登录：使用新版 interface + type=3 接口，避免旧 weapi type=1 触发静默风控
@@ -75,33 +123,62 @@ export default {
     }
   },
 
-  // 在凭据到期前请求续期，支持响应头解析失败时回退原生 CookieManager 读取。
+  // 在凭据到期前请求续期：PC 协议会话优先走 eapi/api，网页会话优先走 weapi，并在失败时自动回退。
   async refreshLogin(cookie) {
-    // CSRF 必须与本次请求使用的 Cookie 属于同一个会话。
     const csrfToken = (cookie.match(/(?:^|;\s*)__csrf=([^;]*)/) || [])[1] || ''
-    const { body, statusCode, headers } = await httpFetch('https://music.163.com/weapi/login/token/refresh', {
-      method: 'post',
-      headers: {
-        'User-Agent': WY_USER_AGENT,
-        cookie,
-        Referer: 'https://music.163.com',
-        origin: 'https://music.163.com',
-      },
-      form: weapi({ csrf_token: csrfToken }),
-    }).promise
-    if (body?.code === 301 || statusCode === 401 || statusCode === 403) {
-      const err = new Error('网易云登录已过期 (301)')
-      err.code = 301
-      throw err
+    const isPcSession = /(?:^|;\s*)os=pc(?:;|$)/i.test(cookie)
+
+    const tryEapi = async () => {
+      const header = buildPcEapiHeader(cookie)
+      const resp = await httpFetch('https://interfacepc.music.163.com/eapi/login/token/refresh', {
+        method: 'post',
+        headers: {
+          'User-Agent': WY_DESKTOP_USER_AGENT,
+          cookie: buildHeaderCookieString(header),
+        },
+        form: eapi('/api/login/token/refresh', { e_r: false, header }),
+      }).promise
+      return normalizeRefreshResult(cookie, resp, 'eapi')
     }
-    if (statusCode !== 200 || body?.code !== 200) {
-      throw new Error(`网易云登录续期失败 (${body?.code ?? statusCode})`)
+
+    const tryApi = async () => {
+      const header = buildPcEapiHeader(cookie)
+      const resp = await httpFetch('https://interface.music.163.com/api/login/token/refresh', {
+        method: 'post',
+        headers: {
+          'User-Agent': WY_DESKTOP_USER_AGENT,
+          cookie: buildHeaderCookieString(header),
+        },
+        form: { csrf_token: csrfToken },
+      }).promise
+      return normalizeRefreshResult(cookie, resp, 'api')
     }
-    try {
-      return { cookie: mergeLoginCookies(cookie, headers), source: 'headers' }
-    } catch {
-      return { cookie: null, source: 'native_fallback' }
+
+    const tryWeapi = async () => {
+      const resp = await httpFetch('https://music.163.com/weapi/login/token/refresh', {
+        method: 'post',
+        headers: {
+          'User-Agent': WY_USER_AGENT,
+          cookie,
+          Referer: 'https://music.163.com',
+          origin: 'https://music.163.com',
+        },
+        form: weapi({ csrf_token: csrfToken }),
+      }).promise
+      return normalizeRefreshResult(cookie, resp, 'weapi')
     }
+
+    const strategies = isPcSession ? [tryEapi, tryApi, tryWeapi] : [tryWeapi, tryEapi, tryApi]
+    let lastError = null
+    for (const strategy of strategies) {
+      try {
+        return await strategy()
+      } catch (err) {
+        if (err?.code === 301) throw err
+        lastError = err
+      }
+    }
+    throw lastError || new Error('网易云登录续期失败')
   },
 
   // 网页登录验证可跳过 UID 缓存，避免把旧缓存误认为有效登录。
