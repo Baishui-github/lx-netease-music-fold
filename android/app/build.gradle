@@ -101,6 +101,9 @@ def npmPackageJson = getNpmPackageJson()
 def verCode = npmPackageJson["versionCode"]
 def verName = npmPackageJson["version"]
 def applicationName = npmPackageJson["name"]
+def customApplicationId = project.findProperty("APP_ID") ?: "com.tencent.qqmusic"
+def buildUniversalApk = project.hasProperty("BUILD_UNIVERSAL_APK") ? project.property("BUILD_UNIVERSAL_APK").toBoolean() : true
+def apkVariantSuffix = project.findProperty("APK_SUFFIX") ?: ""
 
 android {
     ndkVersion rootProject.ext.ndkVersion
@@ -110,7 +113,7 @@ android {
 
     namespace "com.lxnetease.music.mobile"
     defaultConfig {
-        applicationId "com.tencent.qqmusic"
+        applicationId customApplicationId
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode verCode
@@ -121,7 +124,7 @@ android {
         abi {
             reset()
             enable enableSeparateBuildPerCPUArchitecture
-            universalApk true  // If true, also generate a universal APK
+            universalApk buildUniversalApk  // If true, also generate a universal APK
             include (*reactNativeArchitectures())
         }
     }
@@ -179,12 +182,12 @@ android {
             def abi = output.getFilter(OutputFile.ABI)
             if (abi == null) {  // null for the universal-debug, universal-release variants
                 output.outputFileName =
-                        "${applicationName}-v${defaultConfig.versionName}-universal.apk"
+                        "${applicationName}-v${defaultConfig.versionName}${apkVariantSuffix}-universal.apk"
             } else {
                 output.versionCodeOverride =
                         defaultConfig.versionCode * 1000 + versionCodes.get(abi)
                 output.outputFileName =
-                        "${applicationName}-v${defaultConfig.versionName}-${abi}.apk"
+                        "${applicationName}-v${defaultConfig.versionName}${apkVariantSuffix}-${abi}.apk"
             }
 
         }

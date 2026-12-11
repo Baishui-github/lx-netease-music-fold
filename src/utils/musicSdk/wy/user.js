@@ -7,18 +7,100 @@ import { setWyVipType } from "@/store/user/action";
 // 续期时合并服务器返回的登录凭据。
 import { mergeLoginCookies } from './loginCookie'
 
+const WY_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const WY_PC_COOKIE = 'os=pc; appver=3.0.18.203152'
+
 export default {
-  // 在凭据到期前请求续期，仅在响应明确成功且返回新凭据时更新。
+  // PC 客户端协议二维码登录：创建 unikey
+  async createQrLoginKey() {
+    const { body, statusCode } = await httpFetch('https://music.163.com/weapi/login/qrcode/unikey', {
+      method: 'post',
+      headers: {
+        'User-Agent': WY_USER_AGENT,
+        cookie: WY_PC_COOKIE,
+        Referer: 'https://music.163.com',
+        origin: 'https://music.163.com',
+      },
+      form: weapi({ type: 1 }),
+    }).promise
+    if (statusCode !== 200 || body?.code !== 200 || !body?.unikey) {
+      throw new Error('获取登录二维码失败')
+    }
+    return {
+      unikey: body.unikey,
+      url: `https://music.163.com/login?codekey=${body.unikey}`,
+    }
+  },
+
+  // PC 客户端协议二维码登录：轮询扫码状态（800 过期 / 801 等待 / 802 待确认 / 803 成功）
+  async checkQrLoginStatus(key) {
+    const { body, statusCode, headers } = await httpFetch('https://music.163.com/weapi/login/qrcode/client/login', {
+      method: 'post',
+      headers: {
+        'User-Agent': WY_USER_AGENT,
+        cookie: WY_PC_COOKIE,
+        Referer: 'https://music.163.com',
+        origin: 'https://music.163.com',
+      },
+      form: weapi({ type: 1, key }),
+    }).promise
+    if (statusCode !== 200 || !body) {
+      throw new Error('检查扫码状态失败')
+    }
+    if (body.code === 803) {
+      try {
+        return {
+          code: 803,
+          cookie: mergeLoginCookies(WY_PC_COOKIE, headers),
+          needNativeFallback: false,
+          message: body.message || '登录成功',
+        }
+      } catch {
+        return {
+          code: 803,
+          cookie: null,
+          needNativeFallback: true,
+          message: body.message || '登录成功',
+        }
+      }
+    }
+    return {
+      code: body.code,
+      nickname: body.nickname || '',
+      message: body.message || '',
+      cookie: null,
+      needNativeFallback: false,
+    }
+  },
+
+  // 在凭据到期前请求续期，支持响应头解析失败时回退原生 CookieManager 读取。
   async refreshLogin(cookie) {
     // CSRF 必须与本次请求使用的 Cookie 属于同一个会话。
     const csrfToken = (cookie.match(/(?:^|;\s*)__csrf=([^;]*)/) || [])[1] || ''
     const { body, statusCode, headers } = await httpFetch('https://music.163.com/weapi/login/token/refresh', {
       method: 'post',
-      headers: { cookie, Referer: 'https://music.163.com', origin: 'https://music.163.com' },
+      headers: {
+        'User-Agent': WY_USER_AGENT,
+        cookie,
+        Referer: 'https://music.163.com',
+        origin: 'https://music.163.com',
+      },
       form: weapi({ csrf_token: csrfToken }),
     }).promise
-    if (statusCode !== 200 || body?.code !== 200) throw new Error('网易云登录续期失败')
-    return mergeLoginCookies(cookie, headers)
+    if (body?.code === 301 || statusCode === 401 || statusCode === 403) {
+      const err = new Error('网易云登录已过期 (301)')
+      err.code = 301
+      throw err
+    }
+    if (statusCode !== 200 || body?.code !== 200) {
+      throw new Error(`网易云登录续期失败 (${body?.code ?? statusCode})`)
+    }
+    try {
+      return { cookie: mergeLoginCookies(cookie, headers), source: 'headers' }
+    } catch {
+      return { cookie: null, source: 'native_fallback' }
+    }
   },
 
   // 网页登录验证可跳过 UID 缓存，避免把旧缓存误认为有效登录。

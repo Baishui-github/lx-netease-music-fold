@@ -580,8 +580,10 @@ export const createStyle = <T extends StyleSheet.NamedStyles<T>>(
   return StyleSheet.create(newStyle as StyleSheet.NamedStyles<T>)
 }
 
+export const HORIZONTAL_WIDTH_THRESHOLD = 520
+
 export const isHorizontalMode = (width: number, height: number): boolean => {
-  return width / height > 1.2
+  return width >= HORIZONTAL_WIDTH_THRESHOLD || (height > 0 && width / height > 1.2)
 }
 
 export interface RowInfo {
@@ -601,7 +603,9 @@ export const getRowInfo = (type: RowInfoType = 'full'): RowInfo => {
 
   const win = windowSizeTools.getSize()
   let isMultiRow = isHorizontalMode(win.width, win.height)
-  if (type == 'medium' && win.width / win.height < 1.8) isMultiRow = false
+  if (type == 'medium' && win.width < 840 && (win.height <= 0 || win.width / win.height < 1.8)) {
+    isMultiRow = false
+  }
   // console.log('getRowInfo')
   return {
     rowNum: isMultiRow ? 2 : undefined,

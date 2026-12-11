@@ -2,6 +2,23 @@ name: Build
 
 on:
   workflow_dispatch:
+    inputs:
+      abi_mode:
+        description: '构建架构（Find N5 推荐 arm64-only 提速）'
+        required: true
+        default: 'arm64-only'
+        type: choice
+        options:
+          - arm64-only
+          - all
+      app_id_variant:
+        description: '包名变体（qqmusic 蹭 ColorOS 莫奈/流体云；standalone 独立包名对照测试）'
+        required: true
+        default: 'qqmusic'
+        type: choice
+        options:
+          - qqmusic
+          - standalone
   push:
     branches:
       - main
@@ -24,37 +41,6 @@ jobs:
       - name: Setup Env
         uses: ./.github/actions/setup
 
-      - name: Build Packages
-        env:
-          DISABLE_SVG: 1
-          NODE_OPTIONS: "--max_old_space_size=3072"
-        shell: bash
-        run: |
-          cd android
-          # 1. 现场生成一个临时测试签名文件
-          keytool -genkey -v -keystore app/test.keystore -alias testalias -storepass testpass -keypass testpass -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Test, O=Test, C=US"
-          
-          chmod +x ./gradlew
-          
-          # 2. 带上临时签名进行最终落款打包
-          ./gradlew assembleRelease \
-            -PMYAPP_UPLOAD_STORE_FILE=test.keystore \
-            -PMYAPP_UPLOAD_KEY_ALIAS=testalias \
-            -PMYAPP_UPLOAD_STORE_PASSWORD=testpass \
-            -PMYAPP_UPLOAD_KEY_PASSWORD=testpass \
-            --no-daemon \
-            --no-parallel \
-            -Dorg.gradle.workers.max=2 \
-            -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m"
-            
-          # 3. 兼容性重命名，确保产物顺利输出
-          cd app/build/outputs/apk/release
-          for file in *.apk; do
-            if [ -f "$file" ] && [[ "$file" != lx-netease-music-mobile* ]]; then
-              mv "$file" "lx-netease-music-mobile-v${PACKAGE_VERSION}-universal.apk"
-            fi
-          done
-
       - name: Get package version
         id: package_version
         shell: bash
@@ -62,6 +48,83 @@ jobs:
           PACKAGE_VERSION=$(node -p -e 'require("./package.json").version')
           echo "PACKAGE_VERSION=${PACKAGE_VERSION}" >> "$GITHUB_ENV"
           echo "package_version=${PACKAGE_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Packages
+        env:
+          DISABLE_SVG: 1
+          NODE_OPTIONS: "--max_old_space_size=3072"
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ABI_MODE: ${{ inputs.abi_mode || 'arm64-only' }}
+          APP_ID_VARIANT: ${{ inputs.app_id_variant || 'qqmusic' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+
+          # 1. 优先使用仓库 Secrets 中的固定签名，未配置时回退临时签名
+          KEYSTORE_FILE="test.keystore"
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "Using fixed release keystore from repository secrets."
+            KEYSTORE_FILE="release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "app/${KEYSTORE_FILE}"
+            SIGN_STORE_PASS="$KEYSTORE_PASSWORD"
+            SIGN_KEY_ALIAS="$KEY_ALIAS"
+            SIGN_KEY_PASS="$KEY_PASSWORD"
+          else
+            echo "::warning::Fixed signing secrets (KEYSTORE_BASE64/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD) not configured; falling back to ephemeral keystore."
+            keytool -genkey -v -keystore "app/${KEYSTORE_FILE}" -alias testalias -storepass testpass -keypass testpass -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Test, O=Test, C=US"
+            SIGN_STORE_PASS="testpass"
+            SIGN_KEY_ALIAS="testalias"
+            SIGN_KEY_PASS="testpass"
+          fi
+
+          # 2. 解析目标架构与包名变体
+          if [ "${ABI_MODE}" = "all" ]; then
+            RN_ARCHS="armeabi-v7a,arm64-v8a,x86,x86_64"
+            BUILD_UNIVERSAL="true"
+          else
+            RN_ARCHS="arm64-v8a"
+            BUILD_UNIVERSAL="false"
+          fi
+
+          if [ "${APP_ID_VARIANT}" = "standalone" ]; then
+            TARGET_APP_ID="com.lxnetease.music.mobile"
+            APK_SUFFIX="-standalone"
+          else
+            TARGET_APP_ID="com.tencent.qqmusic"
+            APK_SUFFIX=""
+          fi
+
+          echo "Build config: version=${PACKAGE_VERSION}, abi=${RN_ARCHS}, universal=${BUILD_UNIVERSAL}, appId=${TARGET_APP_ID}"
+
+          chmod +x ./gradlew
+          trap 'rm -f app/release.keystore app/test.keystore' EXIT
+
+          ./gradlew assembleRelease \
+            -PMYAPP_UPLOAD_STORE_FILE="${KEYSTORE_FILE}" \
+            -PMYAPP_UPLOAD_KEY_ALIAS="${SIGN_KEY_ALIAS}" \
+            -PMYAPP_UPLOAD_STORE_PASSWORD="${SIGN_STORE_PASS}" \
+            -PMYAPP_UPLOAD_KEY_PASSWORD="${SIGN_KEY_PASS}" \
+            -PreactNativeArchitectures="${RN_ARCHS}" \
+            -PBUILD_UNIVERSAL_APK="${BUILD_UNIVERSAL}" \
+            -PAPP_ID="${TARGET_APP_ID}" \
+            -PAPK_SUFFIX="${APK_SUFFIX}" \
+            --no-daemon \
+            --no-parallel \
+            -Dorg.gradle.workers.max=2 \
+            -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m"
+
+          # 3. 兼容性重命名，确保产物命名规范
+          cd app/build/outputs/apk/release
+          for file in *.apk; do
+            if [ -f "$file" ] && [[ "$file" != lx-netease-music-mobile* ]]; then
+              mv "$file" "lx-netease-music-mobile-v${PACKAGE_VERSION}${APK_SUFFIX}-${RN_ARCHS}.apk"
+            fi
+          done
+          ls -lh *.apk
 
       - name: Resolve release target
         id: release_target
@@ -105,10 +168,10 @@ jobs:
           md5sum *.apk
 
       - name: Upload Artifact
-        uses: ./.github/actions/upload-artifact
-        env:
-          PACKAGE_VERSION: ${{ env.PACKAGE_VERSION }}
-
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-v${{ env.PACKAGE_VERSION }}-release
+          path: android/app/build/outputs/apk/release/*.apk
 
   Release:
     name: Release
@@ -148,10 +211,6 @@ jobs:
           draft: false
           tag_name: ${{ needs.Android.outputs.release_tag }}
           files: |
-            artifacts/lx-netease-music-mobile-v${{ needs.Android.outputs.package_version }}-arm64-v8a.apk
-            artifacts/lx-netease-music-mobile-v${{ needs.Android.outputs.package_version }}-armeabi-v7a.apk
-            artifacts/lx-netease-music-mobile-v${{ needs.Android.outputs.package_version }}-x86_64.apk
-            artifacts/lx-netease-music-mobile-v${{ needs.Android.outputs.package_version }}-x86.apk
-            artifacts/lx-netease-music-mobile-v${{ needs.Android.outputs.package_version }}-universal.apk
+            artifacts/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

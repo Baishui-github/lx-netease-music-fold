@@ -5,34 +5,50 @@
  * width:375
  * height:667
  */
-import { PixelRatio } from 'react-native'
+import { Dimensions, PixelRatio } from 'react-native'
 import { windowSizeTools } from './windowSizeTools'
 
 // 高保真的宽度和高度
 const designWidth = 375.0
 const designHeight = 667.0
 
-// 获取屏幕的dp
-const size = windowSizeTools.getSize()
-// console.log('size', size)
-let screenW = size.width
-let screenH = size.height
-if (screenW > screenH) {
-  const temp = screenW
-  screenW = screenH
-  screenH = temp
-}
-let fontScale = PixelRatio.getFontScale()
-let pixelRatio = PixelRatio.get()
-// 根据dp获取屏幕的px
-let screenPxW = PixelRatio.getPixelSizeForLayoutSize(screenW)
-let screenPxH = PixelRatio.getPixelSizeForLayoutSize(screenH)
-// console.log(screenPxW, screenPxH)
+let screenW = 0
+let screenH = 0
+let fontScale = PixelRatio.getFontScale() || 1
+let pixelRatio = PixelRatio.get() || 1
+let scale = 1
 
-const scaleW = screenPxW / designWidth
-const scaleH = screenPxH / designHeight
-const scale = Math.min(scaleW, scaleH, 3.1)
-// console.log(scale)
+const updateScreenMetrics = (size?: { width: number; height: number }) => {
+  const current = size && size.width > 0 && size.height > 0 ? size : windowSizeTools.getSize()
+  const fallback = Dimensions.get('window')
+  let w = current.width > 0 ? current.width : fallback.width
+  let h = current.height > 0 ? current.height : fallback.height
+  if (w > h) {
+    const temp = w
+    w = h
+    h = temp
+  }
+  screenW = w || designWidth
+  screenH = h || designHeight
+  fontScale = PixelRatio.getFontScale() || 1
+  pixelRatio = PixelRatio.get() || 1
+  const screenPxW = PixelRatio.getPixelSizeForLayoutSize(screenW)
+  const screenPxH = PixelRatio.getPixelSizeForLayoutSize(screenH)
+  const scaleW = screenPxW / designWidth
+  const scaleH = screenPxH / designHeight
+  scale = Math.min(scaleW, scaleH, 3.1)
+}
+
+const ensureMetricsFresh = () => {
+  const currentRatio = PixelRatio.get() || 1
+  const currentFontScale = PixelRatio.getFontScale() || 1
+  if (screenW <= 0 || pixelRatio !== currentRatio || fontScale !== currentFontScale) {
+    updateScreenMetrics()
+  }
+}
+
+updateScreenMetrics()
+windowSizeTools.onSizeChanged(updateScreenMetrics)
 
 /**
  * 设置text
@@ -40,14 +56,11 @@ const scale = Math.min(scaleW, scaleH, 3.1)
  * @returns dp
  */
 export function getTextSize(size: number) {
-  // console.log('screenW======' + screenW)
-  // console.log('screenPxW======' + screenPxW)
-  let scaleWidth = screenW / designWidth
-  let scaleHeight = screenH / designHeight
-  // console.log(scaleWidth, scaleHeight)
-  let scale = Math.min(scaleWidth, scaleHeight, 1.3)
-  size = Math.floor((size * scale) / fontScale)
-  // console.log(size)
+  ensureMetricsFresh()
+  const scaleWidth = screenW / designWidth
+  const scaleHeight = screenH / designHeight
+  const textScale = Math.min(scaleWidth, scaleHeight, 1.3)
+  size = Math.floor((size * textScale) / fontScale)
   return size
 }
 export function setSpText(size: number) {
@@ -60,9 +73,8 @@ export function setSpText(size: number) {
  * @returns dp
  */
 export function scaleSizeH(size: number) {
-  // console.log(screenPxH / designHeight)
-  // let scaleHeight = size * Math.min(screenPxH / designHeight, 3.1)
-  let scaleHeight = size * scale
+  ensureMetricsFresh()
+  const scaleHeight = size * scale
   size = Math.floor(scaleHeight / pixelRatio)
   return size * global.lx.fontSize
 }
@@ -73,9 +85,8 @@ export function scaleSizeH(size: number) {
  * @returns dp
  */
 export function scaleSizeW(size: number) {
-  // console.log(screenPxW / designWidth)
-  // let scaleWidth = size * Math.min(screenPxW / designWidth, 3.1)
-  let scaleWidth = size * scale
+  ensureMetricsFresh()
+  const scaleWidth = size * scale
   size = Math.floor(scaleWidth / pixelRatio)
   return size * global.lx.fontSize
 }
@@ -89,6 +100,7 @@ export const scaleSizeHR = (size: number) => {
 }
 
 export const scaleSizeAbsHR = (size: number) => {
-  let scaleHeight = size * scale
+  ensureMetricsFresh()
+  const scaleHeight = size * scale
   return size * 2 - Math.floor(scaleHeight / pixelRatio)
 }

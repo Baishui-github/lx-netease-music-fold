@@ -191,14 +191,17 @@ public class UtilsModule extends ReactContextBaseJavaModule {
     if (Build.VERSION.SDK_INT >= 24) {
       // API24 and up has a package installer that can handle FileProvider content:// URIs
       Uri contentUri;
+      String actualAuthority = reactContext.getPackageName() + ".provider";
       try {
-        contentUri = FileProvider.getUriForFile(getReactApplicationContext(), fileProviderAuthority, file);
-      } catch (Exception e) {
-        // FIXME should be a Promise.reject really
-        Log.e("Utils", "installApk exception with authority name '" + fileProviderAuthority + "'", e);
-        promise.reject("Utils", "installApk exception with authority name '" + fileProviderAuthority + "'");
-        return;
-        // throw e;
+        contentUri = FileProvider.getUriForFile(getReactApplicationContext(), actualAuthority, file);
+      } catch (Exception firstErr) {
+        try {
+          contentUri = FileProvider.getUriForFile(getReactApplicationContext(), fileProviderAuthority, file);
+        } catch (Exception e) {
+          Log.e("Utils", "installApk exception with authority name '" + actualAuthority + "'", e);
+          promise.reject("Utils", "installApk exception with authority name '" + actualAuthority + "'");
+          return;
+        }
       }
       Intent installApp = new Intent(Intent.ACTION_INSTALL_PACKAGE);
       installApp.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);

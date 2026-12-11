@@ -9,7 +9,12 @@ import {toast} from "@/utils/tools";
 
 const defaultHeaders = {
   'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+}
+
+let wySessionExpiredHandler = null
+export const setWySessionExpiredHandler = (handler) => {
+  wySessionExpiredHandler = handler
 }
 // var proxyUrl = "http://" + user + ":" + password + "@" + host + ":" + port;
 // var proxiedRequest = request.defaults({'proxy': proxyUrl});
@@ -228,6 +233,7 @@ const fetchData = (url, { timeout = 15000, ...options }) => {
             try {
               const parsedBody = JSON.parse(resp.body);
               if (parsedBody?.code === 301 && url.includes('music.163.com')) {
+                wySessionExpiredHandler?.()
                 throw new Error('登录状态已过期');
               }
               resp.body = parsedBody;

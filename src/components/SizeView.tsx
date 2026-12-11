@@ -17,18 +17,27 @@ const getStatusbarHeight = (winHeight: number, layoutHeight: number) => {
 
 export default memo(
   () => {
+    const viewRef = useRef<View>(null)
     const currentHeightRef = useRef(commonState.statusbarHeight)
     const sizeRef = useRef([0, 0])
     const dimensionsChangedRef = useRef(true)
-    const handleLayout = useCallback(
-      ({
-        nativeEvent: { layout },
-      }: LayoutChangeEvent | { nativeEvent: { layout: { width: number; height: number } } }) => {
-        // console.log('handleLayout')
-        if (!dimensionsChangedRef.current) return
+    const measureTokenRef = useRef(0)
+    const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+    const syncLayout = useCallback(
+      (layout: { width: number; height: number }, force = false) => {
+        if (layout.width <= 0 || layout.height <= 0) return
+        const currentSize = windowSizeTools.getSize()
+        // 软键盘弹出只会改变高度，宽度变化必然是折叠/旋转/分屏等窗口尺寸变化。
+        const widthChanged = Math.abs(Math.round(layout.width) - currentSize.width) > 1
+        if (!force && !dimensionsChangedRef.current && !widthChanged) return
+
+        const token = ++measureTokenRef.current
         void getWindowSize().then((size) => {
-          dimensionsChangedRef.current = false
-          // console.log(layout, size)
+          if (token !== measureTokenRef.current) return
+          if (!fallbackTimerRef.current) {
+            dimensionsChangedRef.current = false
+          }
           sizeRef.current = [size.height, layout.height]
           const height = getStatusbarHeight(size.height, layout.height)
 
@@ -36,26 +45,49 @@ export default memo(
             currentHeightRef.current = height
             setStatusbarHeight(height)
           }
-          // console.log(layout, size)
-          const currentSize = windowSizeTools.getSize()
-          if (currentSize.width != layout.width || currentSize.height != layout.height) {
+          const latestSize = windowSizeTools.getSize()
+          if (
+            latestSize.width != Math.round(layout.width) ||
+            latestSize.height != Math.round(layout.height)
+          ) {
             windowSizeTools.setWindowSize(layout.width, layout.height)
           }
         })
       },
       []
     )
+
+    const handleLayout = useCallback(
+      ({
+        nativeEvent: { layout },
+      }: LayoutChangeEvent | { nativeEvent: { layout: { width: number; height: number } } }) => {
+        syncLayout(layout)
+      },
+      [syncLayout]
+    )
+
     useEffect(() => {
-      // let timeout: NodeJS.Timeout | null = null
       const subscription = Dimensions.addEventListener('change', () => {
         dimensionsChangedRef.current = true
-        // if (timeout) clearTimeout(timeout)
-        // timeout = setTimeout(() => {
-        //   timeout = null
-        //   viewRef.current?.measureInWindow((x, y, width, height) => {
-        //     handleLayout({ nativeEvent: { layout: { width, height } } })
-        //   })
-        // }, 100)
+        if (fallbackTimerRef.current) clearTimeout(fallbackTimerRef.current)
+        fallbackTimerRef.current = setTimeout(() => {
+          fallbackTimerRef.current = null
+          if (viewRef.current) {
+            viewRef.current.measureInWindow((_x, _y, width, height) => {
+              if (width > 0 && height > 0) {
+                syncLayout({ width, height }, true)
+              } else {
+                void getWindowSize().then((size) => {
+                  syncLayout(size, true)
+                })
+              }
+            })
+          } else {
+            void getWindowSize().then((size) => {
+              syncLayout(size, true)
+            })
+          }
+        }, 120)
       })
 
       const handleSettingUpdate = (keys: Array<keyof LX.AppSetting>) => {
@@ -70,11 +102,15 @@ export default memo(
       global.state_event.on('configUpdated', handleSettingUpdate)
 
       return () => {
+        if (fallbackTimerRef.current) {
+          clearTimeout(fallbackTimerRef.current)
+          fallbackTimerRef.current = null
+        }
         subscription.remove()
         global.state_event.off('configUpdated', handleSettingUpdate)
       }
-    }, [])
-    return <View style={StyleSheet.absoluteFill} onLayout={handleLayout} />
+    }, [syncLayout])
+    return <View ref={viewRef} style={StyleSheet.absoluteFill} onLayout={handleLayout} />
   },
   () => true
 )

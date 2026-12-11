@@ -1,5 +1,6 @@
 import { forwardRef, useImperativeHandle, useRef, useCallback, useEffect, useState } from 'react';
-import { View, StyleSheet, TouchableOpacity } from 'react-native';
+import { ActivityIndicator, Platform, View, StyleSheet, TouchableOpacity } from 'react-native';
+import Svg, { Path } from 'react-native-svg';
 import Modal, { type ModalType } from '@/components/common/Modal';
 import WebView, { type WebViewNavigation } from 'react-native-webview';
 import { useTheme } from '@/store/theme/hook';
@@ -11,44 +12,72 @@ import wyApi from '@/utils/musicSdk/wy/user';
 import CookieManager from '@react-native-cookies/cookies';
 // 登录成功后直接持久化，不依赖设置页面是否仍挂载。
 import { beginWyWebLogin, setWyCookie } from '@/core/wySession';
+import { generateQrMatrix, type QrMatrix } from '@/utils/qrCode';
 
 
 const LOGIN_PAGES = {
   mobile: {
     url: 'https://music.163.com/m/login',
-    userAgent: 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
   },
   desktop: {
     url: 'https://music.163.com/#/login',
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36 Edg/108.0.1462.54',
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   },
 };
-type LoginMode = keyof typeof LOGIN_PAGES;
+type LoginMode = keyof typeof LOGIN_PAGES | 'qr';
 const isNeteasePage = (url: string) => /^https:\/\/music\.163\.com(?:[/?#]|$)/i.test(url);
+
+const MODE_LABELS: Array<{ key: LoginMode; label: string }> = [
+  { key: 'mobile', label: '手机版' },
+  { key: 'desktop', label: '网页版' },
+  { key: 'qr', label: 'PC扫码(长效)' },
+];
 
 export interface WebLoginModalType {
   show: () => void;
 }
 
-const Header = ({ onClose, loginMode, onToggleMode }: {
+const Header = ({ onClose, loginMode, onSelectMode }: {
   onClose: () => void;
   loginMode: LoginMode;
-  onToggleMode: () => void;
+  onSelectMode: (mode: LoginMode) => void;
 }) => {
   const theme = useTheme();
   const statusBarHeight = useStatusbarHeight();
 
   return (
-    <View style={[styles.header, { height: 50 + statusBarHeight, paddingTop: statusBarHeight, backgroundColor: theme['c-content-background'] }]}>
-      <TouchableOpacity onPress={onClose} style={styles.backButton}>
-        <Icon name="chevron-left" size={24} color={theme['c-font']} />
-      </TouchableOpacity>
-      <Text size={18} style={styles.title} numberOfLines={1}>网易云音乐登录</Text>
-      <TouchableOpacity onPress={onToggleMode} style={styles.loginModeButton} accessibilityRole="button">
-        <Text size={13} color={theme['c-primary-font']}>
-          {loginMode === 'mobile' ? '网页版登录' : '手机版登录'}
-        </Text>
-      </TouchableOpacity>
+    <View style={{ backgroundColor: theme['c-content-background'] }}>
+      <View style={[styles.header, { height: 50 + statusBarHeight, paddingTop: statusBarHeight }]}>
+        <TouchableOpacity onPress={onClose} style={styles.backButton}>
+          <Icon name="chevron-left" size={24} color={theme['c-font']} />
+        </TouchableOpacity>
+        <Text size={18} style={styles.title} numberOfLines={1}>网易云音乐登录</Text>
+        <View style={styles.backButton} />
+      </View>
+      <View style={[styles.modeBar, { borderBottomColor: theme['c-border-background'] }]}>
+        {MODE_LABELS.map(item => {
+          const active = loginMode === item.key;
+          return (
+            <TouchableOpacity
+              key={item.key}
+              onPress={() => onSelectMode(item.key)}
+              style={[
+                styles.modeTab,
+                active && { borderBottomWidth: 2, borderBottomColor: theme['c-primary-font'] },
+              ]}
+              accessibilityRole="button"
+            >
+              <Text
+                size={13}
+                color={active ? theme['c-primary-font'] : theme['c-font-label']}
+              >
+                {item.label}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
     </View>
   );
 };
@@ -62,24 +91,120 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
   const checkedCookieRef = useRef('');
   const cookieCheckedAtRef = useRef(0);
   const cookiePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const qrPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const qrKeyRef = useRef('');
+  const loginModeRef = useRef<LoginMode>('mobile');
   const [loginMode, setLoginMode] = useState<LoginMode>('mobile');
+  const [qrMatrix, setQrMatrix] = useState<QrMatrix | null>(null);
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrStatusText, setQrStatusText] = useState('正在生成 PC 协议二维码...');
+  const [qrExpired, setQrExpired] = useState(false);
   const theme = useTheme();
+
+  const stopQrPolling = useCallback(() => {
+    if (qrPollRef.current !== null) {
+      clearInterval(qrPollRef.current);
+      qrPollRef.current = null;
+    }
+    qrKeyRef.current = '';
+  }, []);
 
   const finishLogin = useCallback(() => {
     if (cookiePollRef.current !== null) {
       clearInterval(cookiePollRef.current);
       cookiePollRef.current = null;
     }
+    stopQrPolling();
     const session = loginSessionRef.current;
     loginSessionRef.current = null;
     session?.finish();
-  }, []);
+  }, [stopQrPolling]);
   useEffect(() => finishLogin, [finishLogin]);
+
+  const handleClose = useCallback(() => {
+    modalRef.current?.setVisible(false);
+  }, []);
+
+  const startQrLogin = useCallback(async () => {
+    stopQrPolling();
+    const pageVersion = pageVersionRef.current;
+    const session = loginSessionRef.current;
+    setQrLoading(true);
+    setQrExpired(false);
+    setQrMatrix(null);
+    setQrStatusText('正在获取 PC 协议登录二维码...');
+    try {
+      const { unikey, url } = await wyApi.createQrLoginKey();
+      if (pageVersionRef.current !== pageVersion || loginSessionRef.current !== session) return;
+      const matrix = generateQrMatrix(url);
+      qrKeyRef.current = unikey;
+      setQrMatrix(matrix);
+      setQrStatusText('请使用网易云音乐 App 扫码登录');
+      setQrLoading(false);
+
+      qrPollRef.current = setInterval(() => {
+        if (loggedInRef.current || isCheckingRef.current || qrKeyRef.current !== unikey) return;
+        void (async () => {
+          try {
+            const res = await wyApi.checkQrLoginStatus(unikey);
+            if (pageVersionRef.current !== pageVersion || loginSessionRef.current !== session || qrKeyRef.current !== unikey) return;
+            if (res.code === 800) {
+              stopQrPolling();
+              setQrExpired(true);
+              setQrStatusText('二维码已过期，请点击下方按钮刷新');
+            } else if (res.code === 801) {
+              setQrStatusText('请使用网易云音乐 App 扫码登录');
+            } else if (res.code === 802) {
+              setQrStatusText(res.nickname ? `已扫码（${res.nickname}），请在 App 内确认登录` : '已扫码，请在网易云音乐 App 内确认登录');
+            } else if (res.code === 803) {
+              stopQrPolling();
+              isCheckingRef.current = true;
+              setQrStatusText('扫码成功，正在校验登录凭据...');
+              try {
+                let cookie = res.cookie;
+                if (!cookie && res.needNativeFallback) {
+                  if (Platform.OS === 'android') await CookieManager.flush().catch(() => {});
+                  const nativeCookies = await CookieManager.get('https://music.163.com', true);
+                  const pairs = Object.values(nativeCookies)
+                    .filter(c => c?.name && c?.value)
+                    .map(c => `${c.name}=${c.value}`);
+                  if (pairs.length) cookie = `os=pc; ${pairs.join('; ')}`;
+                }
+                if (!cookie || !/(?:^|;\s*)MUSIC_U=[^;]+/.test(cookie)) {
+                  throw new Error('未获取到有效 MUSIC_U');
+                }
+                await wyApi.getUid(cookie, 0, true, { silent: true });
+                if (pageVersionRef.current !== pageVersion || loginSessionRef.current !== session) return;
+                loggedInRef.current = true;
+                await setWyCookie(cookie, { syncNative: true });
+                toast('PC 协议扫码登录成功！');
+                handleClose();
+              } catch (err: any) {
+                setQrExpired(true);
+                setQrStatusText(`登录校验失败：${err?.message || '请刷新重试'}`);
+              } finally {
+                if (pageVersionRef.current === pageVersion) isCheckingRef.current = false;
+              }
+            }
+          } catch {
+            // 单次网络抖动不中断轮询
+          }
+        })();
+      }, 2000);
+    } catch (err: any) {
+      if (pageVersionRef.current !== pageVersion) return;
+      setQrLoading(false);
+      setQrExpired(true);
+      setQrStatusText(err?.message || '二维码获取失败，请重试');
+    }
+  }, [handleClose, stopQrPolling]);
 
   useImperativeHandle(ref, () => ({
     show() {
       pageVersionRef.current += 1;
       checkedCookieRef.current = '';
+      stopQrPolling();
+      loginModeRef.current = 'mobile';
       setLoginMode('mobile');
       loggedInRef.current = false;
       isCheckingRef.current = false;
@@ -96,21 +221,23 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
     },
   }));
 
-  const handleClose = useCallback(() => {
-    modalRef.current?.setVisible(false);
-  }, []);
-
-  const toggleLoginMode = () => {
+  const selectLoginMode = (nextMode: LoginMode) => {
+    if (nextMode === loginModeRef.current) return;
     // 重新创建 WebView，使地址和 UA 一起切换，并丢弃旧页面的异步校验结果。
     pageVersionRef.current += 1;
     checkedCookieRef.current = '';
     loggedInRef.current = false;
     isCheckingRef.current = false;
-    setLoginMode(mode => mode === 'mobile' ? 'desktop' : 'mobile');
+    stopQrPolling();
+    loginModeRef.current = nextMode;
+    setLoginMode(nextMode);
+    if (nextMode === 'qr') {
+      void startQrLogin();
+    }
   };
 
   const readLoginCookies = async () => {
-    if (!loginSessionRef.current || loggedInRef.current || isCheckingRef.current) return;
+    if (!loginSessionRef.current || loggedInRef.current || isCheckingRef.current || loginModeRef.current === 'qr') return;
     const pageVersion = pageVersionRef.current;
     try {
       const cookies = await CookieManager.get('https://music.163.com', true);
@@ -241,21 +368,60 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
   return (
     <Modal ref={modalRef} onHide={finishLogin} statusBarPadding={false} bgHide={false}>
       <View style={[styles.container, { backgroundColor: theme['c-content-background'] }]}>
-        <Header onClose={handleClose} loginMode={loginMode} onToggleMode={toggleLoginMode} />
-        <WebView
-          key={loginMode}
-          ref={webViewRef}
-          source={{ uri: LOGIN_PAGES[loginMode].url }}
-          onMessage={event => {
-            if (event.nativeEvent.data === 'lx-check-login' && isNeteasePage(event.nativeEvent.url)) {
-              void readLoginCookies();
-            }
-          }}
-          injectedJavaScriptBeforeContentLoaded={loginMode === 'mobile' ? injectedJavaScriptBeforeContentLoaded : 'true;'}
-          injectedJavaScript={injectedJavaScript}
-          onNavigationStateChange={handleNavigationStateChange}
-          userAgent={LOGIN_PAGES[loginMode].userAgent}
-        />
+        <Header onClose={handleClose} loginMode={loginMode} onSelectMode={selectLoginMode} />
+        {loginMode === 'qr' ? (
+          <View style={styles.qrContainer}>
+            <View style={styles.qrCard}>
+              {qrLoading ? (
+                <View style={styles.qrPlaceholder}>
+                  <ActivityIndicator size="large" color={theme['c-primary-font']} />
+                </View>
+              ) : qrMatrix ? (
+                <Svg
+                  width={220}
+                  height={220}
+                  viewBox={`-4 -4 ${qrMatrix.size + 8} ${qrMatrix.size + 8}`}
+                >
+                  <Path d={qrMatrix.svgPath} fill="#000000" />
+                </Svg>
+              ) : (
+                <View style={styles.qrPlaceholder}>
+                  <Text size={13} color="#666666">二维码暂不可用</Text>
+                </View>
+              )}
+            </View>
+            <Text size={15} style={styles.qrStatus} color={theme['c-font']}>
+              {qrStatusText}
+            </Text>
+            <Text size={12} style={styles.qrTip} color={theme['c-font-label']}>
+              签发 PC 客户端长效会话（os=pc），更稳定不易过期。单机可截屏后在网易云音乐 App 内「扫一扫 → 相册」扫码确认。
+            </Text>
+            <TouchableOpacity
+              onPress={() => { void startQrLogin(); }}
+              style={[styles.qrRefreshBtn, { backgroundColor: theme['c-button-background'] }]}
+              activeOpacity={0.7}
+            >
+              <Text size={14} color={theme['c-button-font']}>
+                {qrExpired ? '重新获取二维码' : '刷新二维码'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <WebView
+            key={loginMode}
+            ref={webViewRef}
+            source={{ uri: LOGIN_PAGES[loginMode].url }}
+            onMessage={event => {
+              if (event.nativeEvent.data === 'lx-check-login' && isNeteasePage(event.nativeEvent.url)) {
+                void readLoginCookies();
+              }
+            }}
+            injectedJavaScriptBeforeContentLoaded={loginMode === 'mobile' ? injectedJavaScriptBeforeContentLoaded : 'true;'}
+            injectedJavaScript={injectedJavaScript}
+            onNavigationStateChange={handleNavigationStateChange}
+            userAgent={LOGIN_PAGES[loginMode].userAgent}
+          />
+        )}
       </View>
     </Modal>
   );
@@ -271,8 +437,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#eee',
   },
   backButton: {
     padding: 5,
@@ -282,9 +446,47 @@ const styles = StyleSheet.create({
     flex: 1,
     textAlign: 'center',
   },
-  loginModeButton: {
-    paddingVertical: 12,
-    paddingLeft: 8,
-    paddingRight: 5,
+  modeBar: {
+    flexDirection: 'row',
+    borderBottomWidth: 1,
+  },
+  modeTab: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+  },
+  qrContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+  },
+  qrCard: {
+    backgroundColor: '#FFFFFF',
+    padding: 16,
+    borderRadius: 12,
+    elevation: 4,
+    marginBottom: 20,
+  },
+  qrPlaceholder: {
+    width: 220,
+    height: 220,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  qrStatus: {
+    textAlign: 'center',
+    marginBottom: 10,
+  },
+  qrTip: {
+    textAlign: 'center',
+    lineHeight: 18,
+    marginBottom: 20,
+  },
+  qrRefreshBtn: {
+    paddingHorizontal: 20,
+    paddingVertical: 10,
+    borderRadius: 6,
   },
 });

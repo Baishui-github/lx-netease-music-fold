@@ -76,11 +76,11 @@ export default memo(({ componentId }: { componentId: string }) => {
   });
 
   const imageContainerStyle = useMemo(() => {
-    let imgWidth = Math.min(
-      (winWidth * 0.45 - marginLeft - BTN_WIDTH) * 0.76,
-      (winHeight - statusBarHeight - HEADER_HEIGHT) * 0.62,
-    );
+    const widthCandidate = Math.max(0, winWidth * 0.45 - marginLeft - BTN_WIDTH) * 0.76;
+    const heightCandidate = Math.max(0, winHeight - statusBarHeight - HEADER_HEIGHT) * 0.62;
+    let imgWidth = Math.min(widthCandidate, heightCandidate);
     imgWidth -= imgWidth * (global.lx.fontSize - 1) * 0.3;
+    imgWidth = Math.max(60, Number.isFinite(imgWidth) ? imgWidth : 60);
     return {
       width: imgWidth,
       height: imgWidth,
@@ -96,8 +96,9 @@ export default memo(({ componentId }: { componentId: string }) => {
     borderRadius: imageContainerStyle.borderRadius,
   }), [imageContainerStyle.borderRadius]);
 
-  let contentHeight = (winHeight - statusBarHeight - HEADER_HEIGHT) * 0.66;
+  let contentHeight = Math.max(0, winHeight - statusBarHeight - HEADER_HEIGHT) * 0.66;
   contentHeight -= contentHeight * (global.lx.fontSize - 1) * 0.2;
+  contentHeight = Math.max(80, Number.isFinite(contentHeight) ? contentHeight : 80);
 
   return (
     <View style={{ ...styles.container, height: contentHeight }}>

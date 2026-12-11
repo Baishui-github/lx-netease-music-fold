@@ -3,23 +3,39 @@ import CookieManager from '@react-native-cookies/cookies'
 import settingState from '@/store/setting/state'
 import { updateSetting } from '@/core/common'
 import { getData, saveData } from '@/plugins/storage'
-import { toMD5 } from '@/utils/tools'
+import { confirmDialog, toMD5 } from '@/utils/tools'
+import { setWySessionExpiredHandler } from '@/utils/request'
 import wyUserApi from '@/utils/musicSdk/wy/user'
 import { parseCookie } from '@/utils/musicSdk/wy/loginCookie'
 
 // 正常每十二小时续期，失败至少等待半小时；时间戳跨应用重启保留。
 const REFRESH_INTERVAL = 12 * 60 * 60 * 1000
 const RETRY_INTERVAL = 30 * 60 * 1000
+const EXPIRED_PROMPT_COOLDOWN = 10 * 60 * 1000
 const REFRESH_KEY = '@wy_session_refresh_v1'
 const COOKIE_URL = 'https://music.163.com'
 const MUSIC_COOKIE_NAMES = ['MUSIC_U', '__csrf', '__remember_me']
 // 这些父域 Cookie 曾被错误复制到音乐子域，会遮蔽网页登录新签发的 .163.com 会话。
 const LEGACY_PARENT_COOKIE_NAMES = ['P_INFO', 'S_INFO', 'NTES_YD_SESS', '_ntes_nnid', '_ntes_nuid']
 
-// 只记录凭据摘要和下次尝试时间，不额外保存明文 Cookie。
+export type WyRefreshState = 'idle' | 'success' | 'failed' | 'expired'
+
+export interface WyRefreshStatus {
+  lastAttemptAt: number | null
+  lastSuccessAt: number | null
+  lastStatus: WyRefreshState
+  lastMessage: string
+  nextAttemptAt: number | null
+}
+
+// 只记录凭据摘要和续期状态元数据，绝不保存明文 Cookie。
 interface RefreshRecord {
   cookieHash: string
   nextAttemptAt: number
+  lastAttemptAt?: number
+  lastSuccessAt?: number
+  lastStatus?: WyRefreshState
+  lastMessage?: string
 }
 
 // 合并启动、前台切换和定时检查触发的并发请求。
@@ -30,6 +46,110 @@ let initialized = false
 // 原生 Cookie 写入按顺序执行，避免旧账号的写入覆盖新账号。
 let nativeQueue = Promise.resolve()
 let webLoginCount = 0
+let lastExpiredPromptAt = 0
+let expiredPromptVisible = false
+const statusListeners = new Set<(status: WyRefreshStatus) => void>()
+
+const toPublicStatus = (record: RefreshRecord | null): WyRefreshStatus => ({
+  lastAttemptAt: record?.lastAttemptAt ?? null,
+  lastSuccessAt: record?.lastSuccessAt ?? null,
+  lastStatus: record?.lastStatus ?? 'idle',
+  lastMessage: record?.lastMessage ?? '',
+  nextAttemptAt: record?.nextAttemptAt ?? null,
+})
+
+const emitRefreshStatus = () => {
+  const snapshot = toPublicStatus(refreshRecord)
+  for (const listener of statusListeners) {
+    listener(snapshot)
+  }
+}
+
+const loadRefreshRecord = async () => {
+  if (!recordLoaded) {
+    refreshRecord = await getData<RefreshRecord>(REFRESH_KEY).catch(() => null)
+    recordLoaded = true
+    emitRefreshStatus()
+  }
+  return refreshRecord
+}
+
+export const getWyRefreshStatus = (): WyRefreshStatus => toPublicStatus(refreshRecord)
+
+export const loadWyRefreshStatus = async (): Promise<WyRefreshStatus> => {
+  await loadRefreshRecord()
+  return getWyRefreshStatus()
+}
+
+export const subscribeWyRefreshStatus = (listener: (status: WyRefreshStatus) => void) => {
+  statusListeners.add(listener)
+  return () => {
+    statusListeners.delete(listener)
+  }
+}
+
+const sanitizeRefreshError = (err: unknown): { isExpired: boolean; message: string } => {
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '')
+  const code = (err as { code?: number } | null)?.code
+  const isExpired = code === 301 || rawMessage.includes('301') || rawMessage.includes('已过期')
+  if (isExpired) {
+    return { isExpired: true, message: '登录已过期 (301)，请重新登录' }
+  }
+  // 截断并剥离任何潜在键值对，确保不会暴露凭据片段。
+  const brief = rawMessage.replace(/[\r\n]+/g, ' ').replace(/\S+=\S+/g, '***').trim().slice(0, 60)
+  return { isExpired: false, message: brief || '网络异常或风控拒绝，将稍后重试' }
+}
+
+const mergeNativeMusicCookies = (
+  cookie: string,
+  nativeCookies: Record<string, { value?: string } | undefined> | null | undefined
+): string | null => {
+  const nativeMusicU = nativeCookies?.MUSIC_U?.value?.trim()
+  if (!nativeMusicU) return null
+  const cookies = parseCookie(cookie) as Map<string, string>
+  for (const name of MUSIC_COOKIE_NAMES) {
+    const val = nativeCookies?.[name]?.value?.trim()
+    if (val) cookies.set(name, val)
+  }
+  return [...cookies].map(([name, value]) => `${name}=${value}`).join('; ')
+}
+
+export const notifyWySessionExpired = () => {
+  if (webLoginCount || expiredPromptVisible) return
+  const cookie = settingState.setting['common.wy_cookie']
+  if (!parseCookie(cookie).get('MUSIC_U')) return
+  const now = Date.now()
+  if (now - lastExpiredPromptAt < EXPIRED_PROMPT_COOLDOWN) return
+  lastExpiredPromptAt = now
+
+  const cookieHash = toMD5(cookie)
+  refreshRecord = {
+    cookieHash,
+    nextAttemptAt: now + RETRY_INTERVAL,
+    lastAttemptAt: now,
+    lastSuccessAt: refreshRecord?.cookieHash === cookieHash ? refreshRecord.lastSuccessAt : undefined,
+    lastStatus: 'expired',
+    lastMessage: '登录已过期 (301)，请重新登录',
+  }
+  emitRefreshStatus()
+  void saveData(REFRESH_KEY, refreshRecord).catch(() => {})
+
+  expiredPromptVisible = true
+  void confirmDialog({
+    title: '网易云登录已过期',
+    message: '当前网易云 Cookie 已失效，是否立即重新登录？',
+    cancelButtonText: '稍后',
+    confirmButtonText: '去登录',
+  })
+    .then((confirmed) => {
+      if (confirmed) {
+        ;(global.app_event as unknown as { emit: (event: string) => void }).emit('showWebLogin')
+      }
+    })
+    .finally(() => {
+      expiredPromptVisible = false
+    })
+}
 
 const deleteMusicCookie = async (name: string) => {
   if (Platform.OS === 'android') {
@@ -103,35 +223,75 @@ export const setWyCookie = (cookie: string, { syncNative = true } = {}): Promise
 }
 
 // 到期才续期；网络故障、账号失效或服务器拒绝时均保留本地原凭据。
-export const refreshWySession = (): Promise<void> => {
+export const refreshWySession = ({ force = false } = {}): Promise<void> => {
   if (webLoginCount) return Promise.resolve()
   if (pendingRefresh) return pendingRefresh
   // 固定本次请求的会话，返回时再检查用户是否切换账号或退出。
   const cookie = settingState.setting['common.wy_cookie']
   if (!parseCookie(cookie).get('MUSIC_U')) return Promise.resolve()
   pendingRefresh = (async () => {
-    if (!recordLoaded) {
-      refreshRecord = await getData<RefreshRecord>(REFRESH_KEY).catch(() => null)
-      recordLoaded = true
-    }
+    await loadRefreshRecord()
     // 异常的未来时间戳不能导致永久停止续期。
     const cookieHash = toMD5(cookie)
     const now = Date.now()
-    if (refreshRecord?.cookieHash === cookieHash &&
+    if (!force && refreshRecord?.cookieHash === cookieHash &&
       refreshRecord.nextAttemptAt > now && refreshRecord.nextAttemptAt <= now + REFRESH_INTERVAL) return
+    await nativeQueue.catch(() => {})
     if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
-    refreshRecord = { cookieHash, nextAttemptAt: now + RETRY_INTERVAL }
-    try {
-      // 仅使用本次响应返回的新 Cookie，避免读取原生 Cookie 中残留的旧账号。
-      const nextCookie = await wyUserApi.refreshLogin(cookie)
-      if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
-      refreshRecord = { cookieHash: toMD5(nextCookie), nextAttemptAt: Date.now() + REFRESH_INTERVAL }
-      // RN 网络层已按服务器 Set-Cookie 写入同一个 CookieManager，保留真实域、有效期和 HttpOnly。
-      await setWyCookie(nextCookie, { syncNative: false })
-    } catch {
-      // 不输出凭据或服务器原始响应，也不将短暂断网误报为退出登录。
-      console.warn('网易云登录暂未续期，将稍后重试')
+    const prevSuccessAt = refreshRecord?.cookieHash === cookieHash ? refreshRecord.lastSuccessAt : undefined
+    refreshRecord = {
+      cookieHash,
+      nextAttemptAt: now + RETRY_INTERVAL,
+      lastAttemptAt: now,
+      lastSuccessAt: prevSuccessAt,
+      lastStatus: refreshRecord?.lastStatus ?? 'idle',
+      lastMessage: '正在续期...',
     }
+    emitRefreshStatus()
+    try {
+      const result = await wyUserApi.refreshLogin(cookie)
+      if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
+
+      let nextCookie: string | null = result?.cookie ?? null
+      let sourceLabel = '响应头'
+      if (!nextCookie) {
+        // Android RN fetch 可能吞掉 Set-Cookie，兜底从原生 CookieManager 回读。
+        if (Platform.OS === 'android') await CookieManager.flush().catch(() => {})
+        const nativeCookies = await CookieManager.get(COOKIE_URL, true)
+        if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
+        nextCookie = mergeNativeMusicCookies(cookie, nativeCookies)
+        sourceLabel = '原生 Cookie 兜底'
+      }
+      if (!nextCookie) throw new Error('未从响应头或原生 Cookie 获取到有效凭据')
+
+      const successAt = Date.now()
+      refreshRecord = {
+        cookieHash: toMD5(nextCookie),
+        nextAttemptAt: successAt + REFRESH_INTERVAL,
+        lastAttemptAt: now,
+        lastSuccessAt: successAt,
+        lastStatus: 'success',
+        lastMessage: `续期成功（${sourceLabel}）`,
+      }
+      if (nextCookie !== cookie) {
+        // RN 网络层已按服务器 Set-Cookie 写入同一个 CookieManager，保留真实域、有效期和 HttpOnly。
+        await setWyCookie(nextCookie, { syncNative: false })
+      }
+    } catch (err) {
+      // 不输出凭据或服务器原始响应，也不将短暂断网误报为退出登录。
+      const { isExpired, message } = sanitizeRefreshError(err)
+      refreshRecord = {
+        cookieHash,
+        nextAttemptAt: Date.now() + RETRY_INTERVAL,
+        lastAttemptAt: now,
+        lastSuccessAt: prevSuccessAt,
+        lastStatus: isExpired ? 'expired' : 'failed',
+        lastMessage: message,
+      }
+      console.warn('网易云登录暂未续期，将稍后重试')
+      if (isExpired) notifyWySessionExpired()
+    }
+    emitRefreshStatus()
     await saveData(REFRESH_KEY, refreshRecord).catch(() => {
       console.warn('网易云续期时间保存失败')
     })
@@ -147,6 +307,8 @@ export const refreshWySession = (): Promise<void> => {
 export const initWySession = () => {
   if (initialized) return
   initialized = true
+  setWySessionExpiredHandler(notifyWySessionExpired)
+  void loadRefreshRecord()
   AppState.addEventListener('change', state => {
     if (state === 'active') void refreshWySession()
   })
