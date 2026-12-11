@@ -300,18 +300,47 @@ export const refreshWySession = ({ force = false } = {}): Promise<void> => {
         await setWyCookie(nextCookie, { syncNative: false })
       }
     } catch (err) {
-      // 不输出凭据或服务器原始响应，也不将短暂断网误报为退出登录。
+      // 不输出凭据或服务器原始响应，也不将短暂断网或刚签发会话的 400 误报为退出登录。
       const { isExpired, message } = sanitizeRefreshError(err)
-      refreshRecord = {
-        cookieHash,
-        nextAttemptAt: Date.now() + RETRY_INTERVAL,
-        lastAttemptAt: now,
-        lastSuccessAt: prevSuccessAt,
-        lastStatus: isExpired ? 'expired' : 'failed',
-        lastMessage: message,
+      if (!isExpired) {
+        try {
+          await wyUserApi.getUid(cookie, 0, true, { silent: true })
+          if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
+          const verifiedAt = Date.now()
+          const diag = (err as { diagSummary?: string } | null)?.diagSummary
+          refreshRecord = {
+            cookieHash,
+            nextAttemptAt: verifiedAt + REFRESH_INTERVAL,
+            lastAttemptAt: now,
+            lastSuccessAt: verifiedAt,
+            lastStatus: 'success',
+            lastMessage: diag ? `会话有效，暂无需续期 (${diag})` : '会话有效，暂无需续期',
+          }
+        } catch (verifyErr) {
+          if (webLoginCount || settingState.setting['common.wy_cookie'] !== cookie) return
+          const verifyInfo = sanitizeRefreshError(verifyErr)
+          refreshRecord = {
+            cookieHash,
+            nextAttemptAt: Date.now() + RETRY_INTERVAL,
+            lastAttemptAt: now,
+            lastSuccessAt: prevSuccessAt,
+            lastStatus: verifyInfo.isExpired ? 'expired' : 'failed',
+            lastMessage: verifyInfo.isExpired ? verifyInfo.message : message,
+          }
+          if (verifyInfo.isExpired) notifyWySessionExpired()
+        }
+      } else {
+        refreshRecord = {
+          cookieHash,
+          nextAttemptAt: Date.now() + RETRY_INTERVAL,
+          lastAttemptAt: now,
+          lastSuccessAt: prevSuccessAt,
+          lastStatus: 'expired',
+          lastMessage: message,
+        }
+        console.warn('网易云登录已过期，需重新登录')
+        notifyWySessionExpired()
       }
-      console.warn('网易云登录暂未续期，将稍后重试')
-      if (isExpired) notifyWySessionExpired()
     }
     emitRefreshStatus()
     await saveData(REFRESH_KEY, refreshRecord).catch(() => {

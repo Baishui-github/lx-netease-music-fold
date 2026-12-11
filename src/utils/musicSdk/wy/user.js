@@ -13,12 +13,15 @@ const WY_DESKTOP_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.29.205117'
 const WY_PC_COOKIE = 'os=pc; appver=3.1.17.204416'
 
+const WY_DEVICE_ID = toMD5('lx-netease-music-fold-pc-device')
+
 const buildPcEapiHeader = (cookie) => {
   const parsed = parseCookie(cookie)
   const csrfToken = parsed.get('__csrf') || ''
   const musicU = parsed.get('MUSIC_U') || ''
   const header = {
     osver: parsed.get('osver') || 'Microsoft-Windows-10-Professional-build-19045-64bit',
+    deviceId: parsed.get('deviceId') || WY_DEVICE_ID,
     os: parsed.get('os') || 'pc',
     appver: parsed.get('appver') || '3.1.17.204416',
     versioncode: parsed.get('versioncode') || '140',
@@ -41,17 +44,52 @@ const buildHeaderCookieString = (header) =>
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
     .join('; ')
 
+const parseRefreshBody = (body) => {
+  if (body && typeof body === 'object') return body
+  if (typeof body !== 'string') return null
+  const trimmed = body.trim()
+  if (!trimmed) return {}
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    const boundary = trimmed.indexOf('}{')
+    if (boundary > 0) {
+      try {
+        return JSON.parse(trimmed.slice(0, boundary + 1))
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+}
+
 const normalizeRefreshResult = (cookie, { body, statusCode, headers }, channelLabel) => {
-  if (body?.code === 301 || statusCode === 401 || statusCode === 403) {
+  const parsed = parseRefreshBody(body)
+  const rawCode = parsed?.code ?? parsed?.bizCode
+  const numCode = rawCode !== undefined && rawCode !== null && rawCode !== '' ? Number(rawCode) : NaN
+
+  if (numCode === 301 || statusCode === 401 || statusCode === 403) {
     const err = new Error('网易云登录已过期 (301)')
     err.code = 301
+    err.diag = `${channelLabel}:301`
     throw err
   }
-  if (statusCode !== 200 || body?.code !== 200) {
-    const err = new Error(`网易云登录续期失败 (${body?.code ?? statusCode})`)
-    err.code = body?.code ?? statusCode
+
+  const isExplicitOk = statusCode === 200 && numCode === 200
+  const isEmptyOk = statusCode === 200 && parsed && Object.keys(parsed).length === 0
+  if (!isExplicitOk && !isEmptyOk) {
+    const tag = Number.isFinite(numCode)
+      ? `${numCode}`
+      : parsed === null
+        ? `http${statusCode}-nonjson`
+        : `http${statusCode}-nocode`
+    const err = new Error(`网易云登录续期失败 (${tag})`)
+    err.code = Number.isFinite(numCode) ? numCode : statusCode
+    err.diag = `${channelLabel}:${tag}`
     throw err
   }
+
   try {
     return { cookie: mergeLoginCookies(cookie, headers), source: `headers:${channelLabel}` }
   } catch {
@@ -168,17 +206,33 @@ export default {
       return normalizeRefreshResult(cookie, resp, 'weapi')
     }
 
-    const strategies = isPcSession ? [tryEapi, tryApi, tryWeapi] : [tryWeapi, tryEapi, tryApi]
+    const strategies = isPcSession
+      ? [
+          { name: 'eapi', fn: tryEapi },
+          { name: 'api', fn: tryApi },
+          { name: 'weapi', fn: tryWeapi },
+        ]
+      : [
+          { name: 'weapi', fn: tryWeapi },
+          { name: 'eapi', fn: tryEapi },
+          { name: 'api', fn: tryApi },
+        ]
+    const diags = []
     let lastError = null
     for (const strategy of strategies) {
       try {
-        return await strategy()
+        return await strategy.fn()
       } catch (err) {
         if (err?.code === 301) throw err
+        diags.push(err?.diag || `${strategy.name}:err`)
         lastError = err
       }
     }
-    throw lastError || new Error('网易云登录续期失败')
+    const summary = diags.join(' / ')
+    const finalErr = new Error(`续期未通过 (${summary})`)
+    finalErr.code = lastError?.code
+    finalErr.diagSummary = summary
+    throw finalErr
   },
 
   // 网页登录验证可跳过 UID 缓存，避免把旧缓存误认为有效登录。
