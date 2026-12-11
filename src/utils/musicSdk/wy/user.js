@@ -12,9 +12,9 @@ const WY_USER_AGENT =
 const WY_PC_COOKIE = 'os=pc; appver=3.0.18.203152'
 
 export default {
-  // PC 客户端协议二维码登录：创建 unikey
+  // PC 客户端协议二维码登录：使用新版 interface + type=3 接口，避免旧 weapi type=1 触发静默风控
   async createQrLoginKey() {
-    const { body, statusCode } = await httpFetch('https://music.163.com/weapi/login/qrcode/unikey', {
+    const { body, statusCode } = await httpFetch('https://interface.music.163.com/api/login/qrcode/unikey', {
       method: 'post',
       headers: {
         'User-Agent': WY_USER_AGENT,
@@ -22,10 +22,11 @@ export default {
         Referer: 'https://music.163.com',
         origin: 'https://music.163.com',
       },
-      form: weapi({ type: 1 }),
+      form: { type: 3 },
     }).promise
     if (statusCode !== 200 || body?.code !== 200 || !body?.unikey) {
-      throw new Error('获取登录二维码失败')
+      const reason = body?.message ? `${body.message} (${body.code})` : `HTTP ${statusCode}`
+      throw new Error(`获取登录二维码失败：${reason}`)
     }
     return {
       unikey: body.unikey,
@@ -33,9 +34,9 @@ export default {
     }
   },
 
-  // PC 客户端协议二维码登录：轮询扫码状态（800 过期 / 801 等待 / 802 待确认 / 803 成功）
+  // PC 客户端协议二维码登录：轮询扫码状态（800 过期 / 801 等待 / 802 待确认 / 803 成功 / 其余为风控或异常码）
   async checkQrLoginStatus(key) {
-    const { body, statusCode, headers } = await httpFetch('https://music.163.com/weapi/login/qrcode/client/login', {
+    const { body, statusCode, headers } = await httpFetch('https://interface.music.163.com/api/login/qrcode/client/login', {
       method: 'post',
       headers: {
         'User-Agent': WY_USER_AGENT,
@@ -43,10 +44,10 @@ export default {
         Referer: 'https://music.163.com',
         origin: 'https://music.163.com',
       },
-      form: weapi({ type: 1, key }),
+      form: { type: 3, key },
     }).promise
-    if (statusCode !== 200 || !body) {
-      throw new Error('检查扫码状态失败')
+    if (statusCode !== 200 || !body || typeof body !== 'object') {
+      throw new Error(`检查扫码状态失败 (HTTP ${statusCode})`)
     }
     if (body.code === 803) {
       try {

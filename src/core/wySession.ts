@@ -189,35 +189,49 @@ export const beginWyWebLogin = () => {
   }
 }
 
+const sanitizeCookieInput = (raw: string): string =>
+  String(raw ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[^\x20-\x7e]/g, '')
+    .trim()
+
 // 手动导入只同步音乐凭据；Cookie 字符串没有域和属性，不能整体重建浏览器 Cookie。
 export const setWyCookie = (cookie: string, { syncNative = true } = {}): Promise<void> => {
+  const normalized = sanitizeCookieInput(cookie)
   // 先同步更新应用状态，让所有后续请求立即使用新凭据。
-  const previous = settingState.setting['common.wy_cookie']
-  updateSetting({ 'common.wy_cookie': cookie })
+  const previous = String(settingState.setting['common.wy_cookie'] ?? '')
+  if (normalized === previous) return Promise.resolve()
+  updateSetting({ 'common.wy_cookie': normalized })
+  if (!normalized) {
+    refreshRecord = null
+    emitRefreshStatus()
+    void saveData(REFRESH_KEY, null).catch(() => {})
+  }
   if (!syncNative) return Promise.resolve()
   nativeQueue = nativeQueue.catch(() => {}).then(async () => {
-    if (settingState.setting['common.wy_cookie'] !== cookie) return
-    await clearLegacyParentCookies()
+    if (settingState.setting['common.wy_cookie'] !== normalized) return
+    await clearLegacyParentCookies().catch(() => {})
     // 新旧名称的并集同时覆盖更新及用户清空凭据的情况。
-    const cookies = parseCookie(cookie) as Map<string, string>
+    const cookies = parseCookie(normalized) as Map<string, string>
     const previousCookies = parseCookie(previous) as Map<string, string>
     const names = MUSIC_COOKIE_NAMES.filter(name => previousCookies.has(name) || cookies.has(name))
     for (const name of names) {
-      if (settingState.setting['common.wy_cookie'] !== cookie) return
-      if (!cookies.has(name)) {
-        await deleteMusicCookie(name)
+      if (settingState.setting['common.wy_cookie'] !== normalized) return
+      const val = cookies.get(name)
+      if (!val) {
+        await deleteMusicCookie(name).catch(() => {})
         continue
       }
       await CookieManager.set(COOKIE_URL, {
         name,
-        value: cookies.get(name) || '',
+        value: val,
         domain: '.music.163.com',
         path: '/',
         secure: true,
         httpOnly: name === 'MUSIC_U',
-      }, true)
+      }, true).catch(() => {})
     }
-    if (Platform.OS === 'android') await CookieManager.flush()
+    if (Platform.OS === 'android') await CookieManager.flush().catch(() => {})
   })
   return nativeQueue
 }

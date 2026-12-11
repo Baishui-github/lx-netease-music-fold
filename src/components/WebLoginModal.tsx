@@ -1,5 +1,5 @@
 import { forwardRef, useImperativeHandle, useRef, useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Platform, View, StyleSheet, TouchableOpacity } from 'react-native';
+import { ActivityIndicator, AppState, Platform, View, StyleSheet, TouchableOpacity } from 'react-native';
 import Svg, { Path } from 'react-native-svg';
 import Modal, { type ModalType } from '@/components/common/Modal';
 import WebView, { type WebViewNavigation } from 'react-native-webview';
@@ -93,6 +93,7 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
   const cookiePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const qrPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const qrKeyRef = useRef('');
+  const qrPollingBusyRef = useRef(false);
   const loginModeRef = useRef<LoginMode>('mobile');
   const [loginMode, setLoginMode] = useState<LoginMode>('mobile');
   const [qrMatrix, setQrMatrix] = useState<QrMatrix | null>(null);
@@ -107,6 +108,7 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
       qrPollRef.current = null;
     }
     qrKeyRef.current = '';
+    qrPollingBusyRef.current = false;
   }, []);
 
   const finishLogin = useCallback(() => {
@@ -124,6 +126,77 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
   const handleClose = useCallback(() => {
     modalRef.current?.setVisible(false);
   }, []);
+
+  const readNativeNeteaseCookie = async (prependPc = false): Promise<string> => {
+    if (Platform.OS === 'android') await CookieManager.flush().catch(() => {});
+    const merged = new Map<string, string>();
+    for (const url of ['https://music.163.com', 'https://interface.music.163.com']) {
+      try {
+        const cookies = await CookieManager.get(url, true);
+        for (const item of Object.values(cookies)) {
+          if (item?.name && item?.value) merged.set(item.name, item.value);
+        }
+      } catch {
+        // 忽略单个域名读取异常
+      }
+    }
+    if (prependPc && !merged.has('os')) merged.set('os', 'pc');
+    return [...merged].map(([k, v]) => `${k}=${v}`).join('; ');
+  };
+
+  const pollQrOnce = useCallback(async (unikey: string, pageVersion: number, session: ReturnType<typeof beginWyWebLogin> | null, manual = false) => {
+    if (!unikey || loggedInRef.current || isCheckingRef.current || qrKeyRef.current !== unikey || qrPollingBusyRef.current) return;
+    qrPollingBusyRef.current = true;
+    if (manual) setQrStatusText('正在检查扫码结果...');
+    try {
+      const res = await wyApi.checkQrLoginStatus(unikey);
+      if (pageVersionRef.current !== pageVersion || loginSessionRef.current !== session || qrKeyRef.current !== unikey) return;
+      if (res.code === 800) {
+        stopQrPolling();
+        setQrExpired(true);
+        setQrStatusText('二维码已过期，请点击下方按钮重新获取');
+      } else if (res.code === 801) {
+        setQrStatusText(manual ? '尚未检测到扫码，请确认已用网易云 App 扫码并点击确认' : '请使用网易云音乐 App 扫码登录');
+      } else if (res.code === 802) {
+        setQrStatusText(res.nickname ? `已扫码（${res.nickname}），请在 App 内确认登录` : '已扫码，请在网易云音乐 App 内确认登录');
+      } else if (res.code === 803) {
+        stopQrPolling();
+        isCheckingRef.current = true;
+        setQrStatusText('扫码成功，正在校验登录凭据...');
+        try {
+          let cookie = res.cookie;
+          if (!cookie && res.needNativeFallback) {
+            cookie = await readNativeNeteaseCookie(true);
+          }
+          if (!cookie || !/(?:^|;\s*)MUSIC_U=[^;]+/.test(cookie)) {
+            throw new Error('未获取到有效 MUSIC_U');
+          }
+          await wyApi.getUid(cookie, 0, true, { silent: true });
+          if (pageVersionRef.current !== pageVersion || loginSessionRef.current !== session) return;
+          loggedInRef.current = true;
+          await setWyCookie(cookie, { syncNative: true });
+          toast('PC 协议扫码登录成功！');
+          handleClose();
+        } catch (err: any) {
+          setQrExpired(true);
+          setQrStatusText(`登录校验失败：${err?.message || '请刷新重试'}`);
+        } finally {
+          if (pageVersionRef.current === pageVersion) isCheckingRef.current = false;
+        }
+      } else {
+        stopQrPolling();
+        setQrExpired(true);
+        const detail = res.message ? `${res.message} ` : '';
+        setQrStatusText(`网易云风控或状态异常（code: ${res.code}）${detail}，请改用「手机版」登录`);
+      }
+    } catch (err: any) {
+      if (manual && pageVersionRef.current === pageVersion) {
+        setQrStatusText(`检查失败：${err?.message || '网络异常，请重试'}`);
+      }
+    } finally {
+      qrPollingBusyRef.current = false;
+    }
+  }, [handleClose, stopQrPolling]);
 
   const startQrLogin = useCallback(async () => {
     stopQrPolling();
@@ -143,53 +216,7 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
       setQrLoading(false);
 
       qrPollRef.current = setInterval(() => {
-        if (loggedInRef.current || isCheckingRef.current || qrKeyRef.current !== unikey) return;
-        void (async () => {
-          try {
-            const res = await wyApi.checkQrLoginStatus(unikey);
-            if (pageVersionRef.current !== pageVersion || loginSessionRef.current !== session || qrKeyRef.current !== unikey) return;
-            if (res.code === 800) {
-              stopQrPolling();
-              setQrExpired(true);
-              setQrStatusText('二维码已过期，请点击下方按钮刷新');
-            } else if (res.code === 801) {
-              setQrStatusText('请使用网易云音乐 App 扫码登录');
-            } else if (res.code === 802) {
-              setQrStatusText(res.nickname ? `已扫码（${res.nickname}），请在 App 内确认登录` : '已扫码，请在网易云音乐 App 内确认登录');
-            } else if (res.code === 803) {
-              stopQrPolling();
-              isCheckingRef.current = true;
-              setQrStatusText('扫码成功，正在校验登录凭据...');
-              try {
-                let cookie = res.cookie;
-                if (!cookie && res.needNativeFallback) {
-                  if (Platform.OS === 'android') await CookieManager.flush().catch(() => {});
-                  const nativeCookies = await CookieManager.get('https://music.163.com', true);
-                  const pairs = Object.values(nativeCookies)
-                    .filter(c => c?.name && c?.value)
-                    .map(c => `${c.name}=${c.value}`);
-                  if (pairs.length) cookie = `os=pc; ${pairs.join('; ')}`;
-                }
-                if (!cookie || !/(?:^|;\s*)MUSIC_U=[^;]+/.test(cookie)) {
-                  throw new Error('未获取到有效 MUSIC_U');
-                }
-                await wyApi.getUid(cookie, 0, true, { silent: true });
-                if (pageVersionRef.current !== pageVersion || loginSessionRef.current !== session) return;
-                loggedInRef.current = true;
-                await setWyCookie(cookie, { syncNative: true });
-                toast('PC 协议扫码登录成功！');
-                handleClose();
-              } catch (err: any) {
-                setQrExpired(true);
-                setQrStatusText(`登录校验失败：${err?.message || '请刷新重试'}`);
-              } finally {
-                if (pageVersionRef.current === pageVersion) isCheckingRef.current = false;
-              }
-            }
-          } catch {
-            // 单次网络抖动不中断轮询
-          }
-        })();
+        void pollQrOnce(unikey, pageVersion, session, false);
       }, 2000);
     } catch (err: any) {
       if (pageVersionRef.current !== pageVersion) return;
@@ -197,7 +224,21 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
       setQrExpired(true);
       setQrStatusText(err?.message || '二维码获取失败，请重试');
     }
-  }, [handleClose, stopQrPolling]);
+  }, [pollQrOnce, stopQrPolling]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', state => {
+      if (state !== 'active' || !loginSessionRef.current || loggedInRef.current) return;
+      if (loginModeRef.current === 'qr' && qrKeyRef.current) {
+        void pollQrOnce(qrKeyRef.current, pageVersionRef.current, loginSessionRef.current, true);
+      } else if (loginModeRef.current !== 'qr') {
+        void readLoginCookies();
+      }
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [pollQrOnce]);
 
   useImperativeHandle(ref, () => ({
     show() {
@@ -240,9 +281,8 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
     if (!loginSessionRef.current || loggedInRef.current || isCheckingRef.current || loginModeRef.current === 'qr') return;
     const pageVersion = pageVersionRef.current;
     try {
-      const cookies = await CookieManager.get('https://music.163.com', true);
+      const cookieString = await readNativeNeteaseCookie(false);
       if (pageVersion !== pageVersionRef.current) return;
-      const cookieString = Object.values(cookies).map(c => `${c.name}=${c.value}`).join('; ');
       // 桌面页登录可能不跳转；限制重复校验，但允许短暂断网后重试。
       if (cookieString === checkedCookieRef.current && Date.now() - cookieCheckedAtRef.current < 15000) return;
       checkedCookieRef.current = cookieString;
@@ -396,15 +436,28 @@ export default forwardRef<WebLoginModalType, {}>((props, ref) => {
             <Text size={12} style={styles.qrTip} color={theme['c-font-label']}>
               签发 PC 客户端长效会话（os=pc），更稳定不易过期。单机可截屏后在网易云音乐 App 内「扫一扫 → 相册」扫码确认。
             </Text>
-            <TouchableOpacity
-              onPress={() => { void startQrLogin(); }}
-              style={[styles.qrRefreshBtn, { backgroundColor: theme['c-button-background'] }]}
-              activeOpacity={0.7}
-            >
-              <Text size={14} color={theme['c-button-font']}>
-                {qrExpired ? '重新获取二维码' : '刷新二维码'}
-              </Text>
-            </TouchableOpacity>
+            <View style={styles.qrActions}>
+              {!qrExpired && qrKeyRef.current ? (
+                <TouchableOpacity
+                  onPress={() => {
+                    void pollQrOnce(qrKeyRef.current, pageVersionRef.current, loginSessionRef.current, true);
+                  }}
+                  style={[styles.qrRefreshBtn, { backgroundColor: theme['c-primary-background'] }]}
+                  activeOpacity={0.7}
+                >
+                  <Text size={14} color={theme['c-primary-font']}>我已确认，立即检查</Text>
+                </TouchableOpacity>
+              ) : null}
+              <TouchableOpacity
+                onPress={() => { void startQrLogin(); }}
+                style={[styles.qrRefreshBtn, { backgroundColor: theme['c-button-background'] }]}
+                activeOpacity={0.7}
+              >
+                <Text size={14} color={theme['c-button-font']}>
+                  {qrExpired ? '重新获取二维码' : '刷新二维码'}
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
         ) : (
           <WebView
@@ -484,8 +537,14 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     marginBottom: 20,
   },
+  qrActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+  },
   qrRefreshBtn: {
-    paddingHorizontal: 20,
+    paddingHorizontal: 16,
     paddingVertical: 10,
     borderRadius: 6,
   },

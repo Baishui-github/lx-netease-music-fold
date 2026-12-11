@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import { View } from 'react-native';
 import InputItem, { type InputItemProps } from '../../components/InputItem';
 import { useI18n } from '@/lang';
@@ -39,26 +39,37 @@ export default memo(() => {
     return unsubscribe;
   }, []);
 
-  const setCookie = (val: string) => {
+  const setCookie = useCallback((val: string) => {
     // 本地先保存，原生同步失败时保留凭据供应用请求使用。
     void setWyCookie(val).catch(() => {
       toast('Cookie 已保存，网页登录 Cookie 同步失败', 'long');
     });
-  };
+  }, []);
 
-  const handleChanged: InputItemProps['onChanged'] = (text, callback) => {
-    callback(text);
-    setCookie(text);
-  };
+  const handleChanged: InputItemProps['onChanged'] = useCallback((text, callback) => {
+    const cleaned = String(text ?? '').replace(/[\r\n]+/g, ' ').trim();
+    callback(cleaned);
+    setCookie(cleaned);
+  }, [setCookie]);
 
-  const handleSerpApiKeyChanged: InputItemProps['onChanged'] = (text, callback) => {
-    callback(text);
-    updateSetting({ 'common.wy_serpapi_key': text.trim() });
-  };
+  const handleSerpApiKeyChanged: InputItemProps['onChanged'] = useCallback((text, callback) => {
+    const cleaned = String(text ?? '').trim();
+    callback(cleaned);
+    updateSetting({ 'common.wy_serpapi_key': cleaned });
+  }, []);
 
   const handleShowLoginModal = () => {
     // 触发全局事件
     global.app_event.emit('showWebLogin');
+  };
+
+  const handleClearCookie = () => {
+    if (!cookie) {
+      toast('当前 Cookie 已为空');
+      return;
+    }
+    setCookie('');
+    toast('已清空网易云 Cookie');
   };
 
   const handleManualRefresh = () => {
@@ -97,6 +108,7 @@ export default memo(() => {
         <Button onPress={handleManualRefresh} disabled={refreshing}>
           {refreshing ? '续期中...' : '立即续期'}
         </Button>
+        <Button onPress={handleClearCookie}>清空</Button>
       </View>
       <View style={styles.statusContainer}>
         <Text size={12} color={theme['c-font-label']}>

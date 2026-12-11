@@ -117,9 +117,19 @@ const handleRequestData = async (
     headers
   )
   // 仅为网易云站点补充默认凭据；登录校验和续期显式传入的 Cookie 必须保留。
-  if (/^https?:\/\/(?:[\w-]+\.)*music\.163\.com(?::\d+)?(?:\/|$)/i.test(url) &&
-    !Object.keys(headers).some(name => name.toLowerCase() === 'cookie')) {
-    headers.cookie = settingState.setting['common.wy_cookie']
+  const cookieHeaderKey = Object.keys(headers).find(name => name.toLowerCase() === 'cookie')
+  if (/^https?:\/\/(?:[\w-]+\.)*music\.163\.com(?::\d+)?(?:\/|$)/i.test(url) && !cookieHeaderKey) {
+    const storedCookie = settingState.setting['common.wy_cookie']
+    if (storedCookie) headers.cookie = storedCookie
+  }
+  const activeCookieKey = Object.keys(headers).find(name => name.toLowerCase() === 'cookie')
+  if (activeCookieKey) {
+    const sanitizedCookie = String(headers[activeCookieKey] ?? '')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/[^\x20-\x7e]/g, '')
+      .trim()
+    if (sanitizedCookie) headers[activeCookieKey] = sanitizedCookie
+    else delete headers[activeCookieKey]
   }
   options.cache = cache
   if (method.toLocaleLowerCase() === 'post' && !headers['Content-Type']) {
