@@ -9,6 +9,10 @@ import {
 } from '@/utils/fs'
 import { getAppearance, toast } from '@/utils/tools'
 import settingState from '@/store/setting/state'
+import playerState from '@/store/player/state'
+import userState from '@/store/user/state'
+import { LIST_IDS } from '@/config/constant'
+import { getListMusicSync } from '@/utils/listManage'
 // import { PlayerMusicInfo } from '@/store/modules/player/playInfo'
 
 export { useBufferProgress } from './hook'
@@ -257,15 +261,32 @@ export const onStateChange = async (listener: (state: PlayStatus) => void) => {
  */
 // export const playState = callback => TrackPlayer.addEventListener('playback-state', callback)
 
+export const isCurrentMusicLiked = (): boolean => {
+  const playMusicInfo = playerState.playMusicInfo.musicInfo
+  if (!playMusicInfo) return false
+  const musicInfo = 'progress' in playMusicInfo ? playMusicInfo.metadata.musicInfo : playMusicInfo
+  if (musicInfo.source === 'wy' && settingState.setting['common.wy_cookie']) {
+    const songId = (musicInfo as any)?.meta?.songId
+    if (songId != null) return userState.wy_liked_song_ids.has(String(songId))
+  }
+  try {
+    return getListMusicSync(LIST_IDS.LOVE).some(m => m.id === musicInfo.id)
+  } catch {
+    return false
+  }
+}
+
 export const updateOptions = async (
   isLyricEnabled = settingState.setting['desktopLyric.enable'],
+  isLiked = isCurrentMusicLiked(),
 ) => {
-  // console.log('updateOptions lyric:', isLyricEnabled)
+  // console.log('updateOptions lyric:', isLyricEnabled, 'liked:', isLiked)
   // Button slot mapping:
   // Position 1: Rewind         → LRC lyrics toggle (custom icon)
   // Position 2: SkipToPrevious → Previous track (standard)
   // Position 3: Play/Pause     → Play/Pause
   // Position 4: SkipToNext     → Next track (standard)
+  // Position 5: FastForward    → Favorite/Like toggle (Control Center right slot + Fluid Cloud left CustomAction)
   // Stop is not shown in notification, but handles swipe-to-dismiss → exit app
   return TrackPlayer.updateOptions({
     stopWithApp: true,
@@ -279,6 +300,7 @@ export const updateOptions = async (
       Capability.SkipToPrevious,
       Capability.SkipToNext,
       Capability.JumpBackward,
+      Capability.JumpForward,
     ],
 
     notificationCapabilities: [
@@ -287,6 +309,7 @@ export const updateOptions = async (
       Capability.Play,
       Capability.Pause,
       Capability.SkipToNext,
+      Capability.JumpForward,
     ],
 
     compactCapabilities: [
@@ -299,6 +322,9 @@ export const updateOptions = async (
     // LRC toggle icon on Rewind slot
     // @ts-expect-error - using native drawable resource name
     rewindIcon: { uri: isLyricEnabled ? 'ic_lyric_on' : 'ic_lyric_off' },
+    // [Fork] Favorite/Like toggle icon on Forward slot & Fluid Cloud CustomAction[0]
+    // @ts-expect-error - using native drawable resource name
+    forwardIcon: { uri: isLiked ? 'ic_love_on' : 'ic_love_off' },
   })
 }
 

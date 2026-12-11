@@ -1,17 +1,23 @@
 import TrackPlayer, { State as TPState, Event as TPEvent } from 'react-native-track-player'
 // import { store } from '@/store'
 // import { action as playerAction, STATUS } from '@/store/modules/player'
-import { isTempId, isEmpty } from './utils'
+import { isTempId, isEmpty, isCurrentMusicLiked } from './utils'
 // import { play as lrcPlay, pause as lrcPause } from '@/core/lyric'
 import { exitApp } from '@/core/common'
 import { getCurrentTrackId } from './playList'
-import { pause, play, playNext, playPrev } from '@/core/player/player'
+import { pause, play, playNext, playPrev, collectMusic, uncollectMusic } from '@/core/player/player'
 import { showDesktopLyric, hideDesktopLyric } from '@/core/desktopLyric'
 import { updateSetting } from '@/core/common'
 import settingState from '@/store/setting/state'
+import playerState from '@/store/player/state'
+import userState from '@/store/user/state'
+import { addWyLikedSong, removeWyLikedSong } from '@/store/user/action'
+import wyUserApi from '@/utils/musicSdk/wy/user'
+import { toast } from '@/utils/tools'
 import { onWidgetPlayPause, onWidgetPrev, onWidgetNext } from '@/utils/nativeModules/musicWidget'
 
 let isInitialized = false
+let isTogglingLike = false
 
 // let retryTrack: LX.Player.Track | null = null
 // let retryGetUrlId: string | null = null
@@ -24,6 +30,40 @@ let isInitialized = false
 const handleExitApp = async (reason: string) => {
   global.lx.isPlayedStop = false
   exitApp(reason)
+}
+
+// [Fork] Toggle like/favorite for current track from Fluid Cloud / Control Center button
+const handleToggleCurrentFavorite = async () => {
+  if (isTogglingLike) return
+  const playMusicInfo = playerState.playMusicInfo.musicInfo
+  if (!playMusicInfo) return
+  const musicInfo = 'progress' in playMusicInfo ? playMusicInfo.metadata.musicInfo : playMusicInfo
+  if (musicInfo.source === 'wy' && settingState.setting['common.wy_cookie']) {
+    const songId = (musicInfo as any)?.meta?.songId
+    if (songId == null) return
+    const like = !userState.wy_liked_song_ids.has(String(songId))
+    isTogglingLike = true
+    try {
+      await wyUserApi.likeSong(songId, like)
+      if (like) {
+        addWyLikedSong(songId)
+        toast('喜欢成功')
+      } else {
+        removeWyLikedSong(songId)
+        toast('取消喜欢成功')
+      }
+    } catch (error: any) {
+      toast(`操作失败: ${error?.message || '请稍后重试'}`)
+    } finally {
+      isTogglingLike = false
+    }
+    return
+  }
+  if (isCurrentMusicLiked()) {
+    uncollectMusic()
+  } else {
+    collectMusic()
+  }
 }
 
 const registerPlaybackService = async () => {
@@ -51,7 +91,7 @@ const registerPlaybackService = async () => {
     void playPrev()
   })
 
-  // JumpBackward (Rewind slot) -> LRC toggle
+  // JumpBackward (Rewind slot / CustomAction) -> LRC toggle
   TrackPlayer.addEventListener(TPEvent.RemoteJumpBackward, () => {
     // console.log('remote-jump-backward -> toggle lyric')
     const isEnable = !settingState.setting['desktopLyric.enable']
@@ -64,6 +104,11 @@ const registerPlaybackService = async () => {
         updateSetting({ 'desktopLyric.enable': false })
       })
     }
+  })
+
+  // [Fork] JumpForward (Forward slot / Fluid Cloud left CustomAction) -> Favorite/Like toggle
+  TrackPlayer.addEventListener(TPEvent.RemoteJumpForward, () => {
+    void handleToggleCurrentFavorite()
   })
 
   // Stop is triggered by notification swipe-to-dismiss

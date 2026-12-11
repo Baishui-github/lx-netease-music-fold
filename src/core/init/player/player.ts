@@ -3,11 +3,36 @@ import { pause, playNext } from '@/core/player/player'
 import { setStatusText, setIsPlay } from '@/core/player/playStatus'
 // import { resetPlayerMusicInfo } from '@/core/player/playInfo'
 import { setStop, updateOptions } from '@/plugins/player'
+import { isCurrentMusicLiked } from '@/plugins/player/utils'
 import { delayUpdateMusicInfo } from '@/plugins/player/playList'
+import { LIST_IDS } from '@/config/constant'
 import playerState from '@/store/player/state'
 import settingState from '@/store/setting/state'
 
 export default async (setting: LX.AppSetting) => {
+  let lastOptionLyric: boolean | null = null
+  let lastOptionLiked: boolean | null = null
+
+  // [Fork] Keep Control Center & Fluid Cloud button icons synchronized with lyric & favorite state
+  const syncNotificationOptions = (force = false, lyricOverride?: boolean) => {
+    const isLyricEnabled = lyricOverride ?? settingState.setting['desktopLyric.enable']
+    const isLiked = isCurrentMusicLiked()
+    if (!force && lastOptionLyric === isLyricEnabled && lastOptionLiked === isLiked) return
+    lastOptionLyric = isLyricEnabled
+    lastOptionLiked = isLiked
+    void updateOptions(isLyricEnabled, isLiked).then(() => {
+      if (playerState.playMusicInfo.musicInfo) {
+        delayUpdateMusicInfo(playerState.musicInfo, playerState.lastLyric)
+      }
+    })
+  }
+
+  const handleMyListMusicUpdate = (ids: string[]) => {
+    if (ids.includes(LIST_IDS.LOVE)) {
+      syncNotificationOptions()
+    }
+  }
+
   const setPlayStatus = () => {
     setIsPlay(true)
   }
@@ -51,12 +76,7 @@ export default async (setting: LX.AppSetting) => {
         addPlayedList({ ...(playMusicInfo as LX.Player.PlayMusicInfo) })
     }
     if (keys.includes('desktopLyric.enable')) {
-      void updateOptions(settings['desktopLyric.enable'] as boolean).then(() => {
-        // Force notification rebuild after updating options icon
-        if (playerState.playMusicInfo.musicInfo) {
-          delayUpdateMusicInfo(playerState.musicInfo, playerState.lastLyric)
-        }
-      })
+      syncNotificationOptions(true, settings['desktopLyric.enable'] as boolean)
     }
     if (keys.includes('player.isShowNotificationImage') && playerState.playMusicInfo.musicInfo) {
       delayUpdateMusicInfo(playerState.musicInfo, playerState.lastLyric)
@@ -69,5 +89,8 @@ export default async (setting: LX.AppSetting) => {
   global.app_event.on('stop', setStopStatus)
   global.app_event.on('playerEnded', handleEnded)
   global.app_event.on('picUpdated', updatePic)
+  global.app_event.on('musicToggled', () => { syncNotificationOptions() })
+  global.app_event.on('myListMusicUpdate', handleMyListMusicUpdate)
+  global.state_event.on('wyLikedListChanged', () => { syncNotificationOptions() })
   global.state_event.on('configUpdated', handleConfigUpdated)
 }
