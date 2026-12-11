@@ -61,11 +61,29 @@ public class MusicWidgetProvider extends AppWidgetProvider {
             case ACTION_PLAY_PAUSE:
             case ACTION_PREV:
             case ACTION_NEXT:
-                // Forward the action to the music service via INTERNAL broadcast
-                String internalAction = action.replace("widget.", "widget.INTERNAL_");
-                Intent serviceIntent = new Intent(internalAction);
-                serviceIntent.setPackage(context.getPackageName());
-                context.sendBroadcast(serviceIntent);
+                if (MusicWidgetModule.isJsActive) {
+                    // Forward the action to the music service via INTERNAL broadcast
+                    String internalAction = action.replace("widget.", "widget.INTERNAL_");
+                    Intent serviceIntent = new Intent(internalAction);
+                    serviceIntent.setPackage(context.getPackageName());
+                    context.sendBroadcast(serviceIntent);
+                } else {
+                    // [Fork] Cold start: wake TrackPlayer MusicService via standard ACTION_MEDIA_BUTTON
+                    int keyCode = android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+                    if (ACTION_PREV.equals(action)) {
+                        keyCode = android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+                    } else if (ACTION_NEXT.equals(action)) {
+                        keyCode = android.view.KeyEvent.KEYCODE_MEDIA_NEXT;
+                    }
+                    Intent wakeIntent = new Intent(Intent.ACTION_MEDIA_BUTTON);
+                    wakeIntent.setClassName(context, "com.guichaguri.trackplayer.service.MusicService");
+                    wakeIntent.putExtra(Intent.EXTRA_KEY_EVENT, new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, keyCode));
+                    try {
+                        androidx.core.content.ContextCompat.startForegroundService(context, wakeIntent);
+                    } catch (Exception e) {
+                        Log.e(TAG, "Failed to cold-wake MusicService from widget: " + e.getMessage());
+                    }
+                }
                 break;
             case ACTION_UPDATE_WIDGET:
                 String title = intent.getStringExtra("title");

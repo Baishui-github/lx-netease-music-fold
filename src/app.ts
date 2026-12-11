@@ -9,6 +9,7 @@ import { exitApp } from './utils/nativeModules/utils'
 import { windowSizeTools } from './utils/windowSizeTools'
 import { listenLaunchEvent } from './navigation/regLaunchedEvent'
 import { tipDialog } from './utils/tools'
+import registerPlaybackService from '@/plugins/player/service'
 
 // --- START: CONSOLE LOG PATCH (v2) ---
 if (__DEV__) {
@@ -78,29 +79,53 @@ const getTimeGreeting = () => {
   return ''
 }
 
-void Promise.all([getFontSize(), windowSizeTools.init()])
-  .then(async ([fontSize]) => {
+// [Fork] Shared core initialization so HeadlessJS cold-start playback and foreground UI launch
+// run the exact same setup once without waiting for MainActivity when woken from Control Center.
+let handlePushedHomeScreen: (() => void | Promise<void>) | null = null
+let coreInitPromise: Promise<void> | null = null
+let isCoreInited = false
+let greetingShown = false
+
+const ensureCoreInit = async () => {
+  if (isCoreInited) return
+  if (coreInitPromise) return coreInitPromise
+  coreInitPromise = (async () => {
+    const [fontSize] = await Promise.all([getFontSize(), windowSizeTools.init()])
     global.lx.fontSize = fontSize
     bootLog('Font size setting loaded.')
+    void initLog()
+    const { default: init } = await import('@/core/init')
+    handlePushedHomeScreen = await init()
+    isCoreInited = true
+  })().catch((err) => {
+    coreInitPromise = null
+    throw err
+  })
+  return coreInitPromise
+}
 
-    let isInited = false
-    let handlePushedHomeScreen: () => void | Promise<void>
+// Register Android TrackPlayer headless task synchronously before Navigation launch event.
+registerPlaybackService(ensureCoreInit)
 
-    const tryGetBootLog = () => {
+const tryGetBootLog = () => {
+  try {
+    return getBootLog()
+  } catch (err) {
+    return 'Get boot log failed.'
+  }
+}
+
+void import('@/navigation')
+  .then(({ init: initNavigation, navigations }) => {
+    initNavigation(async () => {
       try {
-        return getBootLog()
-      } catch (err) {
-        return 'Get boot log failed.'
-      }
-    }
-
-    const handleInit = async () => {
-      if (isInited) return
-      void initLog()
-      const { default: init } = await import('@/core/init')
-      try {
-        handlePushedHomeScreen = await init()
-        showStartupGreeting(getTimeGreeting())
+        await ensureCoreInit()
+        // Refresh window dimensions once Activity is attached (important for foldable screens after headless wake).
+        await windowSizeTools.init()
+        if (!greetingShown) {
+          greetingShown = true
+          showStartupGreeting(getTimeGreeting())
+        }
       } catch (err: any) {
         void tipDialog({
           title: '初始化失败 (Init Failed)',
@@ -112,18 +137,12 @@ void Promise.all([getFontSize(), windowSizeTools.init()])
         })
         return
       }
-      isInited ||= true
-    }
-    const { init: initNavigation, navigations } = await import('@/navigation')
-
-    initNavigation(async () => {
-      await handleInit()
-      if (!isInited) return
+      if (!isCoreInited) return
 
       await navigations
         .pushHomeScreen()
         .then(() => {
-          void handlePushedHomeScreen()
+          void handlePushedHomeScreen?.()
         })
         .catch((err: any) => {
           void tipDialog({

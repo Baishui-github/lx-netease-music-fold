@@ -18,6 +18,8 @@ import com.facebook.react.modules.core.DeviceEventManagerModule;
 public class MusicWidgetModule extends ReactContextBaseJavaModule {
 
     private static final String TAG = "MusicWidgetModule";
+    // [Fork] Tracks whether React JS widget listener is alive for cold-start fallback.
+    public static volatile boolean isJsActive = false;
     private final ReactApplicationContext reactContext;
     private BroadcastReceiver widgetActionReceiver;
 
@@ -25,6 +27,7 @@ public class MusicWidgetModule extends ReactContextBaseJavaModule {
         super(reactContext);
         this.reactContext = reactContext;
         registerWidgetActionReceiver();
+        isJsActive = true;
     }
 
     @Override
@@ -86,6 +89,7 @@ public class MusicWidgetModule extends ReactContextBaseJavaModule {
 
     @Override
     public void onCatalystInstanceDestroy() {
+        isJsActive = false;
         super.onCatalystInstanceDestroy();
         if (widgetActionReceiver != null) {
             try {

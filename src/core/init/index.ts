@@ -46,38 +46,46 @@ const handlePushedHomeScreen = async () => {
 }
 
 let isInited = false
+let initPromise: Promise<typeof handlePushedHomeScreen> | null = null
 export default async () => {
   if (isInited) return handlePushedHomeScreen
-  bootLog('Initing...')
-  commonActions.setFontSize(global.lx.fontSize)
-  bootLog('Font size changed.')
-  const setting = await initSetting()
-  bootLog('Setting inited.')
-  initWySession()
-  // console.log(setting)
+  if (initPromise) return initPromise
+  initPromise = (async () => {
+    bootLog('Initing...')
+    commonActions.setFontSize(global.lx.fontSize)
+    bootLog('Font size changed.')
+    const setting = await initSetting()
+    bootLog('Setting inited.')
+    initWySession()
+    // console.log(setting)
 
-  // 将没有相互依赖的初始化任务并行化
-  await Promise.all([
-    initTheme(setting),
-    initI18n(setting),
-    initUserApi(setting),
-    initUiMode(),
-  ])
-  bootLog('Theme, I18n, UserApi inited.')
+    // 将没有相互依赖的初始化任务并行化
+    await Promise.all([
+      initTheme(setting),
+      initI18n(setting),
+      initUserApi(setting),
+      initUiMode(),
+    ])
+    bootLog('Theme, I18n, UserApi inited.')
 
-  setApiSource(setting['common.apiSource'])
-  bootLog('Api inited.')
+    setApiSource(setting['common.apiSource'])
+    bootLog('Api inited.')
 
-  registerPlaybackService()
-  bootLog('Playback Service Registered.')
-  await initPlayer(setting)
-  bootLog('Player inited.')
-  await dataInit(setting)
-  bootLog('Data inited.')
-  await initCommonState(setting)
-  bootLog('Common State inited.')
+    registerPlaybackService()
+    bootLog('Playback Service Registered.')
+    await initPlayer(setting)
+    bootLog('Player inited.')
+    await dataInit(setting)
+    bootLog('Data inited.')
+    await initCommonState(setting)
+    bootLog('Common State inited.')
 
-  isInited ||= true
+    isInited ||= true
 
-  return handlePushedHomeScreen
+    return handlePushedHomeScreen
+  })().catch((err) => {
+    initPromise = null
+    throw err
+  })
+  return initPromise
 }

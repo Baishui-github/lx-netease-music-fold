@@ -22,6 +22,7 @@ import {
   checkIgnoringBatteryOptimization,
   checkNotificationPermission,
   debounceBackgroundTimer,
+  isActive,
 } from '@/utils/tools'
 import { LIST_IDS } from '@/config/constant'
 import { addListMusics, removeListMusics } from '@/core/list'
@@ -205,7 +206,7 @@ const handleRestorePlay = async (restorePlayInfo: LX.Player.SavedPlayInfo) => {
 
   const playMusicInfo = playerState.playMusicInfo
 
-  void initTrackInfo(musicInfo, playerState.musicInfo)
+  await initTrackInfo(musicInfo, playerState.musicInfo)
 
   void getPicPath({ musicInfo, listId: playMusicInfo.listId }).then((url: string) => {
     if (
@@ -276,8 +277,11 @@ const debouncePlay = debounceBackgroundTimer((musicInfo: LX.Player.PlayMusic) =>
 // 处理音乐播放
 export const handlePlay = async () => {
   if (!isInitialized()) {
-    await checkNotificationPermission()
-    void checkIgnoringBatteryOptimization()
+    // [Fork] Skip interactive Alert dialogs during headless background cold-start playback.
+    if (isActive()) {
+      await checkNotificationPermission()
+      void checkIgnoringBatteryOptimization()
+    }
     await playerInitial({
       volume: settingState.setting['player.volume'],
       playRate: settingState.setting['player.playbackRate'],
@@ -294,8 +298,9 @@ export const handlePlay = async () => {
   resetRandomNextMusicInfo()
 
   if (global.lx.restorePlayInfo) {
-    void handleRestorePlay(global.lx.restorePlayInfo)
+    const restoreInfo = global.lx.restorePlayInfo
     global.lx.restorePlayInfo = null
+    await handleRestorePlay(restoreInfo)
     return
   }
 

@@ -1,3 +1,4 @@
+import { NativeModules, Platform } from 'react-native'
 import TrackPlayer, { State as TPState, Event as TPEvent } from 'react-native-track-player'
 // import { store } from '@/store'
 // import { action as playerAction, STATUS } from '@/store/modules/player'
@@ -5,7 +6,10 @@ import { isTempId, isEmpty, isCurrentMusicLiked } from './utils'
 // import { play as lrcPlay, pause as lrcPause } from '@/core/lyric'
 import { exitApp } from '@/core/common'
 import { getCurrentTrackId } from './playList'
-import { pause, play, playNext, playPrev, collectMusic, uncollectMusic } from '@/core/player/player'
+import { pause, play, playList, playNext, playPrev, collectMusic, uncollectMusic } from '@/core/player/player'
+import { getListMusics } from '@/core/list'
+import { LIST_IDS } from '@/config/constant'
+import { bootLog } from '@/utils/bootLog'
 import { showDesktopLyric, hideDesktopLyric } from '@/core/desktopLyric'
 import { updateSetting } from '@/core/common'
 import settingState from '@/store/setting/state'
@@ -18,6 +22,7 @@ import { onWidgetPlayPause, onWidgetPrev, onWidgetNext } from '@/utils/nativeMod
 
 let isInitialized = false
 let isTogglingLike = false
+let coldStartCoreInit: (() => Promise<unknown>) | null = null
 
 // let retryTrack: LX.Player.Track | null = null
 // let retryGetUrlId: string | null = null
@@ -67,7 +72,10 @@ const handleToggleCurrentFavorite = async () => {
 }
 
 const registerPlaybackService = async () => {
-  if (isInitialized) return
+  if (isInitialized) {
+    await handleColdStartResume()
+    return
+  }
 
   console.log('reg services...')
   TrackPlayer.addEventListener(TPEvent.RemotePlay, () => {
@@ -290,9 +298,73 @@ const registerPlaybackService = async () => {
   //   store.dispatch(playerAction.destroy())
   // })
   isInitialized = true
+  await handleColdStartResume()
 }
 
-export default () => {
+// [Fork] Cold-start playback helper: ensures core init finished, consumes pending native media command,
+// and starts playback silently without requiring MainActivity to open.
+const consumePendingColdStartEvent = async (): Promise<string | null> => {
+  if (Platform.OS !== 'android') return null
+  const player = NativeModules.TrackPlayerModule
+  if (!player?.consumePendingColdStartEvent) return null
+  try {
+    return (await player.consumePendingColdStartEvent()) as string | null
+  } catch {
+    return null
+  }
+}
+
+const playFallbackTrackIfEmpty = async (): Promise<boolean> => {
+  if (playerState.playMusicInfo.musicInfo != null) return false
+  for (const listId of [LIST_IDS.DEFAULT, LIST_IDS.LOVE]) {
+    try {
+      const list = await getListMusics(listId)
+      if (list.length > 0) {
+        await playList(listId, 0)
+        return true
+      }
+    } catch {}
+  }
+  return false
+}
+
+const handleColdStartResume = async () => {
+  try {
+    if (coldStartCoreInit) {
+      await coldStartCoreInit()
+    }
+    // Wait one tick so handleRestorePlay's setProgress timer applies saved play time before play().
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    const pendingEvent = await consumePendingColdStartEvent()
+    if (!pendingEvent) return
+    bootLog(`Cold start media event: ${pendingEvent}`)
+    const startedFallback = await playFallbackTrackIfEmpty()
+    if (startedFallback) return
+    switch (pendingEvent) {
+      case 'remote-next':
+        void playNext()
+        break
+      case 'remote-previous':
+        void playPrev()
+        break
+      case 'remote-play':
+      default: {
+        // If MusicService restarted while JS stayed warm, native queue may be empty.
+        const currentTrack = await TrackPlayer.getCurrentTrack().catch(() => null)
+        if (currentTrack == null) {
+          global.lx.playerTrackId = ''
+        }
+        play()
+        break
+      }
+    }
+  } catch (err: any) {
+    bootLog(`Cold start media resume failed: ${err?.message ?? 'unknown'}`)
+  }
+}
+
+export default (coreInitFn?: () => Promise<unknown>) => {
+  if (coreInitFn) coldStartCoreInit = coreInitFn
   if (global.lx.playerStatus.isRegisteredService) return
   console.log('handle registerPlaybackService...')
   TrackPlayer.registerPlaybackService(() => registerPlaybackService)
