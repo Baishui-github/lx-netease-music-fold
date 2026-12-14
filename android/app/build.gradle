@@ -101,7 +101,7 @@ def npmPackageJson = getNpmPackageJson()
 def verCode = npmPackageJson["versionCode"]
 def verName = npmPackageJson["version"]
 def applicationName = npmPackageJson["name"]
-def customApplicationId = project.findProperty("APP_ID") ?: "com.tencent.qqmusic"
+def customApplicationId = project.findProperty("APP_ID") ?: "com.lxnetease.music.mobile"
 def buildUniversalApk = project.hasProperty("BUILD_UNIVERSAL_APK") ? project.property("BUILD_UNIVERSAL_APK").toBoolean() : true
 def apkVariantSuffix = project.findProperty("APK_SUFFIX") ?: ""
 
